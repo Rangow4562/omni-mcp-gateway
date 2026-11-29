@@ -1325,6 +1325,24 @@ impl MCPRegistry {
         mem
     }
 
+    pub fn save_oauth_as_token(&self, token_id: &str, ciphertext: &str, expires_at: f64) {
+        if let Some(store) = &self.store {
+            store.save_oauth_as_token(token_id, ciphertext, expires_at);
+        }
+    }
+
+    pub fn get_oauth_as_token(&self, token_id: &str) -> Option<(String, f64)> {
+        self.store
+            .as_ref()
+            .and_then(|s| s.get_oauth_as_token(token_id))
+    }
+
+    pub fn delete_oauth_as_token(&self, token_id: &str) -> Option<(String, f64)> {
+        self.store
+            .as_ref()
+            .and_then(|s| s.delete_oauth_as_token(token_id))
+    }
+
     pub fn save_upstream_callback(&self, cb: &PendingUpstreamCallback) {
         {
             let mut guard = self.inner.write().unwrap();

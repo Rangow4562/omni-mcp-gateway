@@ -267,12 +267,29 @@ impl ProductionGatewayContext {
         &self,
         endpoint: &str,
     ) -> (u16, String, Vec<(String, String)>, Vec<u8>) {
+        let base = self.config.public_base_url.trim_end_matches('/');
+        let clean_ep = endpoint
+            .split('?')
+            .next()
+            .unwrap_or(endpoint)
+            .trim_end_matches('/');
+        let scope_suffix = if clean_ep.is_empty() || clean_ep == "/" {
+            ""
+        } else if clean_ep.starts_with('/') {
+            clean_ep
+        } else {
+            ""
+        };
+        let resource_metadata = format!(
+            "{}/.well-known/oauth-protected-resource{}",
+            base, scope_suffix
+        );
         (
             401,
             "application/json".to_string(),
             vec![(
                 "WWW-Authenticate".to_string(),
-                "Bearer resource_metadata=\"/.well-known/oauth-protected-resource\"".to_string(),
+                format!("Bearer resource_metadata=\"{}\"", resource_metadata),
             )],
             json!({
                 "error": format!("Unauthorized: Valid Bearer token required for {}", endpoint)

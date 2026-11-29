@@ -2979,9 +2979,14 @@ fn test_v5_0_protocol_conformance_2026_07_28() {
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("www-authenticate"))
         .unwrap();
-    assert!(www_auth_401
-        .1
-        .contains("resource_metadata=\"/.well-known/oauth-protected-resource\""));
+    assert!(
+        www_auth_401.1.contains("resource_metadata=\"http")
+            && www_auth_401
+                .1
+                .contains("/.well-known/oauth-protected-resource/api/stats\""),
+        "Expected absolute RFC 9728 resource_metadata URL, got: {}",
+        www_auth_401.1
+    );
 
     // 403 returns WWW-Authenticate with error="insufficient_scope"
     let mut agent_h = HashMap::new();
@@ -3013,7 +3018,7 @@ fn test_v5_0_protocol_conformance_2026_07_28() {
     let (oapi_status, _, _, oapi_body) = ctx.handle_http("GET", "/openapi.json", &empty_h, &[]);
     assert_eq!(oapi_status, 200);
     let oapi_json = JsonValue::parse(&String::from_utf8(oapi_body).unwrap()).unwrap();
-    assert_eq!(oapi_json["openapi"].as_str(), Some("3.0.3"));
+    assert_eq!(oapi_json["openapi"].as_str(), Some("3.1.0"));
     assert_eq!(
         oapi_json["info"]["version"].as_str(),
         Some(env!("CARGO_PKG_VERSION"))

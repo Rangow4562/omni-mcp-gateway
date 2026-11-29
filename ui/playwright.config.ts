@@ -7,6 +7,7 @@ export default defineConfig({
   use: {
     baseURL: process.env.OMNI_UI_URL || 'http://127.0.0.1:8080',
     headless: true,
+    channel: process.env.PW_CHANNEL || undefined,
     trace: 'on-first-retry',
   },
 });

@@ -14,7 +14,7 @@ use crate::upstream::{OAuthTokenRecord, UpstreamOAuthTokenStore};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::Ordering;
 
-fn parse_query_params(query: Option<&str>) -> HashMap<String, String> {
+pub(crate) fn parse_query_params(query: Option<&str>) -> HashMap<String, String> {
     let mut map = HashMap::new();
     let Some(q) = query else {
         return map;
@@ -107,7 +107,74 @@ fn validate_url_static_ssrf(url: &str, allow_loopback: bool) -> Result<(), Strin
     Ok(())
 }
 
+pub(crate) type HttpReplyTuple = (u16, String, Vec<(String, String)>, Vec<u8>);
+
 impl ProductionGatewayContext {
+    /// Validates an outbound file download request (extension enabled, `OMNI_FILE_DOWNLOAD_ALLOWED_ORIGINS`,
+    /// expiring HMAC token or Bearer auth, and blob metadata lookup). Used by both the streaming
+    /// chunked listener in `listener.rs` and the buffered fallback in `rest_api.rs`.
+    pub(crate) fn authorize_file_download(
+        &self,
+        raw_path_and_query: &str,
+        headers: &HashMap<String, String>,
+    ) -> Result<crate::models::FileBlobRecord, HttpReplyTuple> {
+        if !self.config.enable_file_uploads_extension {
+            return Err(self.json_response(
+                404,
+                json!({"error": "File uploads extension (OMNI_ENABLE_FILE_UPLOADS_EXTENSION) is disabled"}),
+            ));
+        }
+        if !self.config.file_download_allowed_origins.is_empty() {
+            if let Some(origin) = headers
+                .get("origin")
+                .map(|s| s.trim().trim_end_matches('/'))
+                .filter(|s| !s.is_empty())
+            {
+                let allowed = self
+                    .config
+                    .file_download_allowed_origins
+                    .iter()
+                    .any(|o| o == "*" || o.trim_end_matches('/').eq_ignore_ascii_case(origin));
+                if !allowed {
+                    return Err(self.json_response(
+                        403,
+                        json!({"error": format!("Origin '{}' is not in OMNI_FILE_DOWNLOAD_ALLOWED_ORIGINS", origin)}),
+                    ));
+                }
+            }
+        }
+        let (path_only, query) = match raw_path_and_query.split_once('?') {
+            Some((p, q)) => (p, Some(q)),
+            None => (raw_path_and_query, None),
+        };
+        let stripped = path_only
+            .strip_prefix("/api/v1/files/download/")
+            .or_else(|| path_only.strip_prefix("/api/files/download/"))
+            .unwrap_or("")
+            .trim();
+        let file_id = percent_decode(stripped);
+        if file_id.is_empty() {
+            return Err(self.json_response(400, json!({"error": "Missing file_id"})));
+        }
+        let qparams = parse_query_params(query);
+        let token_ok = qparams
+            .get("token")
+            .map(|t| crate::storage::FileBlobStore::verify_token("download", &file_id, t))
+            .unwrap_or(false);
+        if !token_ok && self.authenticate(headers).is_err() {
+            return Err(self.json_response(
+                401,
+                json!({"error": "Invalid, expired, or missing download token"}),
+            ));
+        }
+        self.file_store.get_metadata(&file_id).ok_or_else(|| {
+            self.json_response(
+                404,
+                json!({"error": format!("File '{}' not found or expired", file_id)}),
+            )
+        })
+    }
+
     pub(crate) fn handle_get(
         &self,
         path: &str,
@@ -197,13 +264,33 @@ impl ProductionGatewayContext {
                     p95_us,
                     p99_us,
                 );
-                let full_metrics = format!("{}{}", metrics_payload, self.task_manager.prometheus_lines());
+                let full_metrics = format!(
+                    "{}{}{}",
+                    metrics_payload,
+                    self.task_manager.prometheus_lines(),
+                    crate::telemetry::global_token_savings().to_prometheus_text()
+                );
                 (
                     200,
                     "text/plain; version=0.0.4; charset=utf-8".to_string(),
                     Vec::new(),
                     full_metrics.into_bytes(),
                 )
+            }
+            "/api/telemetry/token-savings" | "/api/v1/telemetry/token-savings" => {
+                match self.authenticate(headers) {
+                    Ok(p) if p.role.can_satisfy(crate::server::auth::AuthRole::Operator) => {}
+                    Ok(_) => {
+                        return self.forbidden_response(
+                            "/api/v1/telemetry/token-savings",
+                            crate::server::auth::AuthRole::Operator,
+                        );
+                    }
+                    Err(_) => {
+                        return self.unauthorized_response("/api/v1/telemetry/token-savings");
+                    }
+                }
+                self.json_response(200, crate::telemetry::global_token_savings().snapshot_json())
             }
             "/api/skills" => {
                 let qparams = parse_query_params(query);
@@ -244,36 +331,35 @@ impl ProductionGatewayContext {
                 self.json_response(200, json!({"tasks": JsonValue::Array(tasks)}))
             }
             _ if path.starts_with("/api/files/download/") => {
-                if !self.config.enable_file_uploads_extension {
-                    return self.json_response(
-                        404,
-                        json!({"error": "File uploads extension (OMNI_ENABLE_FILE_UPLOADS_EXTENSION) is disabled"}),
-                    );
-                }
-                let file_id = percent_decode(
-                    path.strip_prefix("/api/files/download/")
-                        .unwrap_or("")
-                        .trim(),
-                );
-                let qparams = parse_query_params(query);
-                let token_ok = qparams
-                    .get("token")
-                    .map(|t| crate::storage::FileBlobStore::verify_token("download", &file_id, t))
-                    .unwrap_or(false);
-                if !token_ok && self.authenticate(headers).is_err() {
-                    return self.json_response(401, json!({"error": "Invalid or missing download token"}));
-                }
-                match self.file_store.read_all(&file_id) {
-                    Ok((meta, bytes)) => (
-                        200,
-                        meta.mime_type,
-                        vec![
-                            ("X-Omni-File-Id".to_string(), meta.file_id),
-                            ("X-Omni-File-Sha256".to_string(), meta.sha256),
-                        ],
-                        bytes,
-                    ),
-                    Err(e) => self.json_response(404, json!({"error": e})),
+                let raw_path = match query {
+                    Some(q) if !q.is_empty() => format!("{}?{}", path, q),
+                    _ => path.to_string(),
+                };
+                match self.authorize_file_download(&raw_path, headers) {
+                    Ok(meta) => match self.file_store.read_all(&meta.file_id) {
+                        Ok((meta, bytes)) => {
+                            let safe_name =
+                                crate::extension::file_uploads::sanitize_content_disposition_filename(
+                                    &meta.filename,
+                                );
+                            (
+                                200,
+                                meta.mime_type,
+                                vec![
+                                    (
+                                        "Content-Disposition".to_string(),
+                                        format!("attachment; filename=\"{}\"", safe_name),
+                                    ),
+                                    ("X-Content-Type-Options".to_string(), "nosniff".to_string()),
+                                    ("X-Omni-File-Id".to_string(), meta.file_id),
+                                    ("X-Omni-File-Sha256".to_string(), meta.sha256),
+                                ],
+                                bytes,
+                            )
+                        }
+                        Err(e) => self.json_response(404, json!({"error": e})),
+                    },
+                    Err(err_resp) => err_resp,
                 }
             }
             "/api/stats" => {
@@ -427,14 +513,47 @@ impl ProductionGatewayContext {
                     }),
                 )
             }
-            "/.well-known/oauth-protected-resource" => {
-                let resource_url = format!("http://{}:{}", self.config.host, self.config.port);
-                let auth_srv = format!("{}/oauth", resource_url);
+            "/.well-known/oauth-authorization-server" => self.handle_oauth_as_metadata(),
+            "/oauth/authorize" => {
+                #[cfg(feature = "builtin-oauth-as")]
+                {
+                    self.handle_oauth_as_authorize(query.unwrap_or(""))
+                }
+                #[cfg(not(feature = "builtin-oauth-as"))]
+                {
+                    self.json_response(
+                        501,
+                        json!({"error": "Built-in OAuth 2.1 Authorization Server is not compiled; rebuild with --features builtin-oauth-as or configure an external IdP via OMNI_OAUTH_AUTHORIZATION_SERVERS"}),
+                    )
+                }
+            }
+            _ if path == "/.well-known/oauth-protected-resource"
+                || path.starts_with("/.well-known/oauth-protected-resource/") =>
+            {
+                let base = self.config.public_base_url.trim_end_matches('/');
+                let suffix = path
+                    .strip_prefix("/.well-known/oauth-protected-resource")
+                    .unwrap_or("");
+                let resource_url = if suffix.is_empty() || suffix == "/" {
+                    base.to_string()
+                } else {
+                    format!("{}{}", base, suffix)
+                };
+                let auth_servers: Vec<JsonValue> =
+                    if self.config.oauth_authorization_servers.is_empty() {
+                        vec![JsonValue::from(format!("{}/oauth", base))]
+                    } else {
+                        self.config
+                            .oauth_authorization_servers
+                            .iter()
+                            .map(|s| JsonValue::from(s.as_str()))
+                            .collect()
+                    };
                 self.json_response(
                     200,
                     json!({
                         "resource": resource_url,
-                        "authorization_servers": [auth_srv],
+                        "authorization_servers": JsonValue::Array(auth_servers),
                         "scopes_supported": ["agent", "operator", "approver", "admin"],
                         "bearer_methods_supported": ["header"],
                         "client_id_metadata_document_supported": true,
@@ -476,17 +595,79 @@ impl ProductionGatewayContext {
             "/openapi.json" | "/api/openapi.json" => self.json_response(
                 200,
                 json!({
-                    "openapi": "3.0.3",
+                    "openapi": "3.1.0",
                     "info": {
                         "title": "Omni MCP Gateway API",
                         "version": env!("CARGO_PKG_VERSION"),
-                        "description": "Governed enterprise MCP proxy and Code Mode sandbox execution runtime"
+                        "description": "Governed enterprise MCP 2026-07-28 proxy, OAuth 2.1 / EMA engine, MCP Apps, streaming files, and Code Mode sandbox runtime"
                     },
                     "paths": {
                         "/omni/mcp": {
+                            "get": {
+                                "summary": "Streamable HTTP MCP server capabilities discovery",
+                                "responses": {"200": {"description": "Server capabilities"}}
+                            },
                             "post": {
                                 "summary": "Streamable HTTP JSON-RPC 2.0 MCP interface",
                                 "responses": {"200": {"description": "MCP response"}}
+                            }
+                        },
+                        "/groups/{slug}/mcp": {
+                            "get": {
+                                "summary": "Tool-group scoped MCP capabilities discovery",
+                                "responses": {"200": {"description": "Group MCP capabilities"}}
+                            },
+                            "post": {
+                                "summary": "Tool-group scoped Streamable HTTP JSON-RPC 2.0 MCP endpoint",
+                                "responses": {"200": {"description": "Scoped MCP response"}}
+                            }
+                        },
+                        "/.well-known/oauth-protected-resource": {
+                            "get": {
+                                "summary": "RFC 9728 OAuth 2.0 Protected Resource Metadata (root and path-scoped)",
+                                "responses": {"200": {"description": "Protected resource metadata"}}
+                            }
+                        },
+                        "/.well-known/oauth-authorization-server": {
+                            "get": {
+                                "summary": "RFC 8414 OAuth 2.1 Authorization Server Metadata",
+                                "responses": {"200": {"description": "Authorization server metadata"}}
+                            }
+                        },
+                        "/oauth/authorize": {
+                            "get": {
+                                "summary": "OAuth 2.1 Authorization Endpoint (PKCE S256 + CIMD + RFC 9207 iss, requires builtin-oauth-as)",
+                                "responses": {"302": {"description": "Redirect with authorization code and iss"}}
+                            }
+                        },
+                        "/oauth/token": {
+                            "post": {
+                                "summary": "OAuth 2.1 Token Endpoint (RFC 7523 EMA/ID-JAG jwt-bearer + optional authorization_code/refresh_token)",
+                                "responses": {"200": {"description": "Issued Bearer access token"}}
+                            }
+                        },
+                        "/oauth/register": {
+                            "post": {
+                                "summary": "OAuth 2.1 Dynamic Client Registration (requires builtin-oauth-as + OMNI_OAUTH_AS_ALLOW_DCR=true)",
+                                "responses": {"201": {"description": "Registered client credentials"}}
+                            }
+                        },
+                        "/healthz": {
+                            "get": {
+                                "summary": "Kubernetes liveness probe",
+                                "responses": {"200": {"description": "Gateway alive"}}
+                            }
+                        },
+                        "/readyz": {
+                            "get": {
+                                "summary": "Kubernetes readiness probe",
+                                "responses": {"200": {"description": "Gateway ready"}}
+                            }
+                        },
+                        "/metrics": {
+                            "get": {
+                                "summary": "Prometheus metrics exposition including token savings ROI counters",
+                                "responses": {"200": {"description": "Prometheus text exposition"}}
                             }
                         },
                         "/api/v1/servers": {
@@ -499,6 +680,12 @@ impl ProductionGatewayContext {
                             "get": {
                                 "summary": "Operational metrics and circuit status",
                                 "responses": {"200": {"description": "System telemetry"}}
+                            }
+                        },
+                        "/api/v1/events": {
+                            "get": {
+                                "summary": "Server-Sent Events live gateway telemetry stream",
+                                "responses": {"200": {"description": "SSE stream"}}
                             }
                         },
                         "/api/v1/codemode/eval": {
@@ -527,6 +714,52 @@ impl ProductionGatewayContext {
                             "get": {
                                 "summary": "List durable MCP Tasks GA executions",
                                 "responses": {"200": {"description": "Active and recent MCP tasks"}}
+                            }
+                        },
+                        "/api/v1/files/upload/{upload_id}": {
+                            "put": {
+                                "summary": "Upload binary file blob with signed HMAC token",
+                                "responses": {"200": {"description": "Stored file metadata"}}
+                            }
+                        },
+                        "/api/v1/files/download/{file_id}": {
+                            "get": {
+                                "summary": "Stream outbound file blob in 256 KiB chunks with signed expiring token",
+                                "responses": {"200": {"description": "Binary attachment stream"}}
+                            }
+                        },
+                        "/api/v1/oauth/authorize/{server}": {
+                            "get": {
+                                "summary": "Start PKCE S256 upstream OAuth authorization flow with RFC 9207 issuer binding",
+                                "responses": {"200": {"description": "Authorization URL and state"}}
+                            }
+                        },
+                        "/api/v1/oauth/callback": {
+                            "get": {
+                                "summary": "Complete upstream OAuth PKCE callback with RFC 9207 iss verification",
+                                "responses": {"200": {"description": "Sealed OAuth token status"}}
+                            }
+                        },
+                        "/api/v1/wasm-tools": {
+                            "get": {
+                                "summary": "List registered WebAssembly sandbox tools",
+                                "responses": {"200": {"description": "Wasm tools catalog"}}
+                            },
+                            "post": {
+                                "summary": "Register a new WebAssembly ABI v2 tool",
+                                "responses": {"200": {"description": "Registered Wasm tool"}}
+                            }
+                        },
+                        "/api/v1/telemetry/token-savings": {
+                            "get": {
+                                "summary": "Per-surface, per-group, per-skill, and per-task context/token savings ROI telemetry",
+                                "responses": {"200": {"description": "Token savings ROI snapshot"}}
+                            }
+                        },
+                        "/api/v1/audit": {
+                            "get": {
+                                "summary": "Retrieve SHA-256 Merkle audit log records",
+                                "responses": {"200": {"description": "Merkle audit chain records"}}
                             }
                         }
                     }
@@ -577,6 +810,7 @@ impl ProductionGatewayContext {
                 let capabilities = crate::models::build_server_capabilities(
                     &self.config,
                     crate::models::CapabilityScope::Global,
+                    crate::models::LATEST_MCP_PROTOCOL_VERSION,
                 );
                 self.json_response(
                     200,
@@ -607,6 +841,7 @@ impl ProductionGatewayContext {
                         let capabilities = crate::models::build_server_capabilities(
                             &self.config,
                             crate::models::CapabilityScope::ToolGroup(group.slug.clone()),
+                            crate::models::LATEST_MCP_PROTOCOL_VERSION,
                         );
                         self.json_response(
                             200,
@@ -879,8 +1114,17 @@ impl ProductionGatewayContext {
                 let state = qparams.get("state").cloned().unwrap_or_default();
                 let code = qparams.get("code").cloned().unwrap_or_default();
                 let direct_token = qparams.get("access_token").cloned();
+                let callback_iss = qparams.get("iss").cloned();
                 if state.is_empty() {
                     return self.json_response(400, json!({"error": "Missing OAuth 'state' parameter"}));
+                }
+                if direct_token.as_deref().is_some_and(|t| !t.is_empty())
+                    && self.config.env.eq_ignore_ascii_case("production")
+                {
+                    return self.json_response(
+                        400,
+                        json!({"error": "Direct access_token query parameter is forbidden when OMNI_ENV=production; use authorization_code PKCE exchange"}),
+                    );
                 }
                 // Multi-replica HA lookup: check durable `omni_oauth_flows` first, then local map
                 let flow = if let Some(rec) = self.registry.take_oauth_flow(&state) {
@@ -891,6 +1135,7 @@ impl ProductionGatewayContext {
                         token_endpoint: rec.token_url,
                         client_id: rec.client_id,
                         scope: "mcp:tools".to_string(),
+                        expected_issuer: rec.expected_issuer,
                         created_at: rec.created_at,
                     }
                 } else {
@@ -910,6 +1155,22 @@ impl ProductionGatewayContext {
                 };
                 if now_epoch_secs() - flow.created_at > 600.0 {
                     return self.json_response(400, json!({"error": "OAuth PKCE state expired"}));
+                }
+                // RFC 9207 Authorization Server Issuer Identification enforcement
+                if let Some(ref expected_iss) = flow.expected_issuer {
+                    let got = callback_iss
+                        .as_deref()
+                        .map(|s| s.trim_end_matches('/'));
+                    if got != Some(expected_iss.trim_end_matches('/')) {
+                        return self.json_response(
+                            400,
+                            json!({
+                                "error": "OAuth RFC 9207 issuer ('iss') mismatch",
+                                "expected_issuer": expected_iss.as_str(),
+                                "received_issuer": callback_iss
+                            }),
+                        );
+                    }
                 }
 
                 let token_store = UpstreamOAuthTokenStore::new(&self.config.secrets_dir, None)
@@ -1059,6 +1320,11 @@ impl ProductionGatewayContext {
                     &state,
                     &challenge,
                 );
+                let expected_issuer = qparams
+                    .get("issuer")
+                    .or_else(|| qparams.get("expected_issuer"))
+                    .map(|s| s.trim().trim_end_matches('/').to_string())
+                    .filter(|s| !s.is_empty());
                 let now_ts = now_epoch_secs();
                 self.registry
                     .save_oauth_flow(&crate::models::OAuthFlowRecord {
@@ -1069,6 +1335,7 @@ impl ProductionGatewayContext {
                         token_url: token_endpoint.clone(),
                         client_id: client_id.clone(),
                         redirect_uri: redirect_uri.clone(),
+                        expected_issuer: expected_issuer.clone(),
                         created_at: now_ts,
                         expires_at: now_ts + 600.0,
                     });
@@ -1081,6 +1348,7 @@ impl ProductionGatewayContext {
                         token_endpoint,
                         client_id,
                         scope,
+                        expected_issuer,
                         created_at: now_ts,
                     },
                 );

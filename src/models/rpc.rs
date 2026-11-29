@@ -414,6 +414,8 @@ impl RPCResponse {
 pub const EXT_MCP_TASKS: &str = "io.modelcontextprotocol/tasks";
 pub const EXT_MCP_SKILLS: &str = "io.modelcontextprotocol/skills";
 pub const EXT_MCP_FILES: &str = "io.modelcontextprotocol/files";
+pub const EXT_MCP_APPS: &str = "io.modelcontextprotocol/apps";
+pub const MCP_APP_MIME_TYPE: &str = "text/html;profile=mcp-app";
 
 /// Scope for unified server capability advertisement across `/omni/mcp`, `/groups/<slug>/mcp`,
 /// and `/<service>/mcp`.
@@ -433,6 +435,7 @@ pub struct ClientCapabilitiesMeta {
     pub tasks: bool,
     pub skills: bool,
     pub files: bool,
+    pub apps: bool,
 }
 
 impl ClientCapabilitiesMeta {
@@ -487,6 +490,11 @@ impl ClientCapabilitiesMeta {
             {
                 meta.files = true;
             }
+            if caps.get("apps").is_some()
+                && !matches!(caps.get("apps"), Some(JsonValue::Bool(false)))
+            {
+                meta.apps = true;
+            }
 
             if let Some(exts) = caps.get("extensions") {
                 if exts.get(EXT_MCP_TASKS).is_some() {
@@ -498,6 +506,9 @@ impl ClientCapabilitiesMeta {
                 if exts.get(EXT_MCP_FILES).is_some() {
                     meta.files = true;
                 }
+                if exts.get(EXT_MCP_APPS).is_some() {
+                    meta.apps = true;
+                }
             }
             if let Some(req_arr) = caps.get("required").and_then(|a| a.as_array()) {
                 for item in req_arr {
@@ -505,6 +516,7 @@ impl ClientCapabilitiesMeta {
                         EXT_MCP_TASKS | "tasks" => meta.tasks = true,
                         EXT_MCP_SKILLS | "skills" => meta.skills = true,
                         EXT_MCP_FILES | "files" => meta.files = true,
+                        EXT_MCP_APPS | "apps" => meta.apps = true,
                         _ => {}
                     }
                 }
@@ -522,15 +534,20 @@ pub fn is_required_capability_supported(cap: &str, config: &crate::config::OmniC
         EXT_MCP_TASKS | "tasks" => config.enable_tasks_extension,
         EXT_MCP_SKILLS | "skills" => config.enable_skills_extension,
         EXT_MCP_FILES | "files" => config.enable_file_uploads_extension,
+        EXT_MCP_APPS | "apps" => config.enable_apps_extension,
         _ => false,
     }
 }
 
-/// Builds the unified MCP `2026-07-28` server `capabilities` object for `/omni/mcp`,
-/// `/groups/<slug>/mcp`, and `/<service>/mcp`.
+/// Builds the unified MCP server `capabilities` object for `/omni/mcp`,
+/// `/groups/<slug>/mcp`, and `/<service>/mcp`, scoped by negotiated `protocol_version`.
+///
+/// Under MCP `2026-07-28` and later, `"logging": {}` is omitted because the legacy
+/// `logging/setLevel` capability was deprecated in `2026-07-28`.
 pub fn build_server_capabilities(
     config: &crate::config::OmniConfig,
     scope: CapabilityScope,
+    protocol_version: &str,
 ) -> JsonValue {
     let list_changed = !matches!(scope, CapabilityScope::ToolGroup(_));
     let mut extensions = JsonValue::object();
@@ -570,7 +587,19 @@ pub fn build_server_capabilities(
                 "version": LATEST_MCP_PROTOCOL_VERSION,
                 "maxFileBytes": config.file_upload_max_bytes as i64,
                 "inlineMaxBytes": (256 * 1024) as i64,
-                "uploadBasePath": "/api/v1/files/upload"
+                "uploadBasePath": "/api/v1/files/upload",
+                "downloadBasePath": "/api/v1/files/download"
+            }),
+        );
+    }
+
+    if config.enable_apps_extension {
+        extensions.insert(
+            EXT_MCP_APPS,
+            json!({
+                "version": LATEST_MCP_PROTOCOL_VERSION,
+                "mimeTypes": [MCP_APP_MIME_TYPE],
+                "uiSchemes": ["ui://omni/"]
             }),
         );
     }
@@ -578,9 +607,11 @@ pub fn build_server_capabilities(
     let mut caps = json!({
         "tools": {"listChanged": list_changed},
         "resources": {"subscribe": false, "listChanged": list_changed},
-        "prompts": {"listChanged": list_changed},
-        "logging": {}
+        "prompts": {"listChanged": list_changed}
     });
+    if protocol_version < LATEST_MCP_PROTOCOL_VERSION {
+        caps.insert("logging", JsonValue::object());
+    }
     if extensions
         .as_object()
         .map(|o| !o.is_empty())
@@ -603,7 +634,7 @@ pub fn build_server_discover_result(
         .iter()
         .map(|v| JsonValue::from(*v))
         .collect();
-    let capabilities = build_server_capabilities(config, scope);
+    let capabilities = build_server_capabilities(config, scope, LATEST_MCP_PROTOCOL_VERSION);
     json!({
         "supportedVersions": JsonValue::Array(supported),
         "capabilities": capabilities,

@@ -1,10 +1,10 @@
 import { test, expect } from '@playwright/test';
 
-test.describe('Omni MCP v6.8.5 Fleet, Governance & Observability Studio E2E', () => {
+test.describe('Omni MCP v7.0.0 Fleet, Governance & Observability Studio E2E', () => {
   test('dashboard loads, connects live SSE, and opens all studios', async ({ page }) => {
     await page.goto('/');
     await expect(page.getByText('Omni MCP Gateway')).toBeVisible();
-    await expect(page.getByText('v6.8.5 FLEET READY')).toBeVisible();
+    await expect(page.getByText('v7.0.0 FLEET READY')).toBeVisible();
 
     // Verify Tool Groups Studio opens and renders builder
     await page.getByRole('button', { name: /Tool Groups/i }).click();
@@ -62,6 +62,9 @@ test.describe('Omni MCP v6.8.5 Fleet, Governance & Observability Studio E2E', ()
     await page.getByRole('button', { name: /Merkle Audit Explorer/i }).click();
     await page.getByRole('button', { name: /Verify Cryptographic Chain/i }).click();
     await expect(page.getByTestId('merkle-verify-badge')).toContainText(/Merkle Chain Verified/i);
+    await page.getByTestId('tab-token-roi').click();
+    await expect(page.getByTestId('token-roi-panel')).toBeVisible();
+    await expect(page.getByTestId('token-roi-panel')).toContainText(/Context & Token Savings/i);
     await page.getByRole('button', { name: /Close Observability Studio/i }).click();
 
     // 4. Open Import mcp.json Wizard -> Preview secret ref conversion

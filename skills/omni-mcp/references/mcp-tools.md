@@ -1,4 +1,4 @@
-# OmniMCP Gateway Tool Reference (`v6.8.5`)
+# OmniMCP Gateway Tool Reference (`v7.0.0`)
 
 ## Discovery & Inspection
 

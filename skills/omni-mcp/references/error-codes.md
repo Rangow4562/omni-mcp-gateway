@@ -1,4 +1,4 @@
-# OmniMCP JSON-RPC Error Codes (`v6.8.5`)
+# OmniMCP JSON-RPC Error Codes (`v7.0.0`)
 
 | Code | Name | Typical Cause | Remediation |
 | :--- | :--- | :--- | :--- |

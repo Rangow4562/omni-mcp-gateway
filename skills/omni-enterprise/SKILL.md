@@ -1,18 +1,21 @@
 ---
 name: omni-enterprise
-description: Deploy, govern, and operate OmniMCP v6.8.5 in enterprise environments with remote Streamable HTTP, OMNI_REQUIRE_MCP_AUTH, OIDC/JWKS + RFC 9728 auth, RBAC, Tool Group isolation, Postgres HA, Multi-Cloud File Blobs, Wasm ABI v2, OTLP tracing, and Merkle audit verification.
+description: Deploy, govern, and operate OmniMCP v7.0.0 in enterprise environments with remote Streamable HTTP, OMNI_REQUIRE_MCP_AUTH, OIDC/JWKS + RFC 9728 path-scoped discovery, EMA/ID-JAG (RFC 7523), opt-in builtin-oauth-as, RBAC, Tool Group isolation, Postgres HA, Multi-Cloud File Blobs, Wasm ABI v2, OTLP tracing, Token Savings ROI telemetry, and Merkle audit verification.
 ---
 
-# OmniMCP Enterprise Operations & Governance Skill (`v6.8.5`)
+# OmniMCP Enterprise Operations & Governance Skill (`v7.0.0`)
 
 Use this skill when deploying, securing, or distributing OmniMCP across enterprise teams and coding-agent fleets.
 
-## 1. Remote Streamable HTTP & Strict Authentication
+## 1. Remote Streamable HTTP, RFC 9728 Discovery & OAuth 2.1 / EMA
 
 When binding to a non-loopback interface (`OMNI_HOST=0.0.0.0`):
 - `validate_bind()` requires at least one of `OMNI_AUTH_SECRET`, `OMNI_JWT_SECRET`, or `OMNI_OIDC_JWKS_URI`.
 - `OMNI_REQUIRE_MCP_AUTH` defaults to **`true`** on non-loopback hosts (and `false` on loopback unless explicitly enabled).
-- Unauthenticated requests to `/omni/mcp`, `/groups/<slug>/mcp`, or `/<service>/mcp` return HTTP `401 Unauthorized` with `WWW-Authenticate: Bearer resource_metadata="/.well-known/oauth-protected-resource"` (RFC 9728 / RFC 8707).
+- Unauthenticated requests to `/omni/mcp`, `/groups/<slug>/mcp`, or `/<service>/mcp` return HTTP `401 Unauthorized` with an **absolute** RFC 9728 `WWW-Authenticate: Bearer resource_metadata="https://<host>/.well-known/oauth-protected-resource<scope_suffix>"` header.
+- Configure external IdPs (`Keycloak`, `WorkOS AuthKit`, `Okta`, `Auth0`, `Entra ID`) via `OMNI_OAUTH_AUTHORIZATION_SERVERS` and `OMNI_EMA_TRUSTED_ISSUERS` (for RFC 7523 `jwt-bearer` EMA/ID-JAG exchange on `POST /oauth/token`), or compile with `--features builtin-oauth-as` for a turnkey self-contained OAuth 2.1 Authorization Server (PKCE `S256` + CIMD + RFC 9207 `iss` + `ChaCha20-Poly1305` encrypted `omni_oauth_as_tokens`).
+- Set `OMNI_STRICT_2026_DEPRECATIONS=true` to hard-reject legacy `sampling/createMessage` under MCP `2026-07-28`.
+- **Kubernetes Secret Hygiene**: Mount `OMNI_AUTH_SECRET`, `OMNI_DATABASE_URL`, and cloud storage credentials exclusively from Kubernetes `Secret` `envFrom`/`secretKeyRef` — never inline secrets in manifests or CLI flags.
 
 ### RBAC Hierarchy
 - `Agent` (lowest): MCP execution (`/omni/mcp`, `/groups/<slug>/mcp`), `/api/v1/servers`, `/api/v1/groups`, `/api/v1/skills` (GET), `/api/v1/plugin/manifest` (GET), `/api/v1/codemode/eval`.

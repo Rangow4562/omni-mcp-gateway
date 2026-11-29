@@ -2887,6 +2887,7 @@ pub struct OAuthFlowRecord {
     pub token_url: String,
     pub client_id: String,
     pub redirect_uri: String,
+    pub expected_issuer: Option<String>,
     pub created_at: f64,
     pub expires_at: f64,
 }
@@ -2901,6 +2902,7 @@ impl OAuthFlowRecord {
             "token_url": self.token_url.clone(),
             "client_id": self.client_id.clone(),
             "redirect_uri": self.redirect_uri.clone(),
+            "expected_issuer": self.expected_issuer.as_ref().map(|s| JsonValue::from(s.as_str())).unwrap_or(JsonValue::Null),
             "created_at": self.created_at,
             "expires_at": self.expires_at,
         })
@@ -2918,6 +2920,11 @@ impl OAuthFlowRecord {
         let token_url = v.get("token_url")?.as_str()?.to_string();
         let client_id = v.get("client_id")?.as_str()?.to_string();
         let redirect_uri = v.get("redirect_uri")?.as_str()?.to_string();
+        let expected_issuer = v
+            .get("expected_issuer")
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .map(String::from);
         let created_at = v
             .get("created_at")
             .and_then(|x| x.as_f64())
@@ -2934,6 +2941,7 @@ impl OAuthFlowRecord {
             token_url,
             client_id,
             redirect_uri,
+            expected_issuer,
             created_at,
             expires_at,
         })

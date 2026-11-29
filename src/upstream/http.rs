@@ -636,6 +636,7 @@ impl HttpUpstreamSession {
                         rev_params,
                         self.sampling_policy.clone(),
                         self.call_timeout_ms,
+                        Some(crate::models::LATEST_MCP_PROTOCOL_VERSION),
                     )
                 } else {
                     json!({

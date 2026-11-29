@@ -4,7 +4,7 @@ resolver = "2"
 
 [package]
 name = "omni-mcp"
-version = "6.8.5"
+version = "7.0.0"
 rust-version = "1.75.0"
 edition = "2021"
 authors = ["Omni MCP Engineering"]
@@ -20,6 +20,7 @@ categories = ["web-programming", "network-programming", "command-line-utilities"
 default = ["os-csprng"]
 os-csprng = ["dep:getrandom"]
 tls-rustls = ["dep:rustls", "dep:webpki-roots", "dep:ring"]
+builtin-oauth-as = ["tls-rustls"]
 async-runtime = ["dep:tokio"]
 storage-sqlite = ["dep:rusqlite"]
 storage-postgres = []

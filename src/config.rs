@@ -52,6 +52,13 @@ pub struct OmniConfig {
     pub oidc_jwks_uri: Option<String>,
     pub require_mcp_auth: bool,
     pub seed_builtin_skills: bool,
+    // v7.0.0 OAuth 2.1, Protocol Hygiene, MCP Apps & File Download Settings
+    pub oauth_authorization_servers: Vec<String>,
+    pub strict_2026_deprecations: bool,
+    pub enable_apps_extension: bool,
+    pub file_download_allowed_origins: Vec<String>,
+    pub ema_trusted_issuers: Vec<String>,
+    pub oauth_as_allow_dcr: bool,
 }
 
 impl Default for OmniConfig {
@@ -89,6 +96,39 @@ impl OmniConfig {
             p
         };
         let default_public_base_url = format!("http://{}:{}", host, port);
+        let public_base_url = env::var("OMNI_PUBLIC_BASE_URL")
+            .ok()
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(default_public_base_url);
+        let oauth_authorization_servers = env::var("OMNI_OAUTH_AUTHORIZATION_SERVERS")
+            .ok()
+            .map(|v| {
+                v.split(',')
+                    .map(|s| s.trim().trim_end_matches('/').to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| {
+                if let Ok(iss) = env::var("OMNI_OIDC_ISSUER") {
+                    let trimmed = iss.trim().trim_end_matches('/').to_string();
+                    if !trimmed.is_empty() {
+                        return vec![trimmed];
+                    }
+                }
+                vec![format!("{}/oauth", public_base_url)]
+            });
+        let parse_csv_env = |key: &str| -> Vec<String> {
+            env::var(key)
+                .map(|v| {
+                    v.split(',')
+                        .map(|s| s.trim().trim_end_matches('/').to_string())
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
         let parse_bool_env = |key: &str, default_val: bool| -> bool {
             env::var(key)
                 .map(|v| matches!(v.trim().to_lowercase().as_str(), "true" | "1" | "yes"))
@@ -199,11 +239,7 @@ impl OmniConfig {
                 "OMNI_ENABLE_FILE_UPLOADS_EXTENSION",
                 false,
             ),
-            public_base_url: env::var("OMNI_PUBLIC_BASE_URL")
-                .ok()
-                .map(|s| s.trim().trim_end_matches('/').to_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or(default_public_base_url),
+            public_base_url,
             task_sync_grace_ms: env::var("OMNI_TASK_SYNC_GRACE_MS")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -246,6 +282,12 @@ impl OmniConfig {
                 .filter(|s| !s.is_empty()),
             require_mcp_auth: parse_bool_env("OMNI_REQUIRE_MCP_AUTH", default_require_mcp_auth),
             seed_builtin_skills: parse_bool_env("OMNI_SEED_BUILTIN_SKILLS", false),
+            oauth_authorization_servers,
+            strict_2026_deprecations: parse_bool_env("OMNI_STRICT_2026_DEPRECATIONS", false),
+            enable_apps_extension: parse_bool_env("OMNI_ENABLE_APPS_EXTENSION", true),
+            file_download_allowed_origins: parse_csv_env("OMNI_FILE_DOWNLOAD_ALLOWED_ORIGINS"),
+            ema_trusted_issuers: parse_csv_env("OMNI_EMA_TRUSTED_ISSUERS"),
+            oauth_as_allow_dcr: parse_bool_env("OMNI_OAUTH_AS_ALLOW_DCR", false),
         }
     }
 }

@@ -751,6 +751,7 @@ impl PostgresRegistryBackend {
         CREATE INDEX IF NOT EXISTS idx_omni_mcp_tasks_status_expires ON omni_mcp_tasks (status, expires_at);
         CREATE TABLE IF NOT EXISTS omni_oauth_flows (state TEXT PRIMARY KEY, expires_at DOUBLE PRECISION NOT NULL, payload JSONB NOT NULL);
         CREATE TABLE IF NOT EXISTS omni_oauth_tokens (server_name TEXT PRIMARY KEY, payload JSONB NOT NULL, updated_at DOUBLE PRECISION NOT NULL);
+        CREATE TABLE IF NOT EXISTS omni_oauth_as_tokens (token_id TEXT PRIMARY KEY, ciphertext TEXT NOT NULL, expires_at DOUBLE PRECISION NOT NULL);
         CREATE TABLE IF NOT EXISTS omni_upstream_callbacks (request_id TEXT PRIMARY KEY, payload JSONB NOT NULL);
         CREATE TABLE IF NOT EXISTS omni_file_blobs (file_id TEXT PRIMARY KEY, expires_at DOUBLE PRECISION NOT NULL, payload JSONB NOT NULL);
         CREATE TABLE IF NOT EXISTS omni_file_blob_chunks (file_id TEXT NOT NULL, chunk_idx INTEGER NOT NULL, data BYTEA NOT NULL, PRIMARY KEY (file_id, chunk_idx));
@@ -1494,6 +1495,51 @@ impl RegistryStorageBackend for PostgresRegistryBackend {
         let payload = rows.into_iter().next()?.into_iter().next().flatten()?;
         let json = JsonValue::parse(&payload).ok()?;
         OAuthTokenRecord::from_json(&json)
+    }
+
+    fn save_oauth_as_token(&self, token_id: &str, ciphertext: &str, expires_at: f64) {
+        if let Some(ref mem) = self.memory_fallback {
+            mem.save_oauth_as_token(token_id, ciphertext, expires_at);
+            return;
+        }
+        let exp = format!("{}", expires_at);
+        let _ = self.run_query(
+            "INSERT INTO omni_oauth_as_tokens (token_id, ciphertext, expires_at) VALUES ($1, $2, $3::double precision) \
+             ON CONFLICT (token_id) DO UPDATE SET ciphertext = EXCLUDED.ciphertext, expires_at = EXCLUDED.expires_at",
+            &[token_id, ciphertext, &exp],
+        );
+    }
+
+    fn get_oauth_as_token(&self, token_id: &str) -> Option<(String, f64)> {
+        if let Some(ref mem) = self.memory_fallback {
+            return mem.get_oauth_as_token(token_id);
+        }
+        let rows = self
+            .run_query(
+                "SELECT ciphertext, expires_at::text FROM omni_oauth_as_tokens WHERE token_id = $1",
+                &[token_id],
+            )
+            .ok()?;
+        let mut row = rows.into_iter().next()?.into_iter();
+        let ct = row.next().flatten()?;
+        let exp: f64 = row.next().flatten()?.parse().ok()?;
+        Some((ct, exp))
+    }
+
+    fn delete_oauth_as_token(&self, token_id: &str) -> Option<(String, f64)> {
+        if let Some(ref mem) = self.memory_fallback {
+            return mem.delete_oauth_as_token(token_id);
+        }
+        let rows = self
+            .run_query(
+                "DELETE FROM omni_oauth_as_tokens WHERE token_id = $1 RETURNING ciphertext, expires_at::text",
+                &[token_id],
+            )
+            .ok()?;
+        let mut row = rows.into_iter().next()?.into_iter();
+        let ct = row.next().flatten()?;
+        let exp: f64 = row.next().flatten()?.parse().ok()?;
+        Some((ct, exp))
     }
 
     fn save_upstream_callback(&self, cb: &PendingUpstreamCallback) {

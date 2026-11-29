@@ -809,6 +809,108 @@ pub async fn handle_async_stream<S>(
         };
 
         let path_base = path.split('?').next().unwrap_or(&path).to_string();
+        let is_file_download_route = method == "GET"
+            && (path_base.starts_with("/api/v1/files/download/")
+                || path_base.starts_with("/api/files/download/"));
+        if is_file_download_route {
+            let ctx_dl = ctx.clone();
+            let p_dl = path.clone();
+            let h_dl = headers.clone();
+            let auth_res =
+                tokio::task::spawn_blocking(move || ctx_dl.authorize_file_download(&p_dl, &h_dl))
+                    .await;
+            match auth_res {
+                Ok(Ok(meta)) => {
+                    let safe_name =
+                        crate::extension::file_uploads::sanitize_content_disposition_filename(
+                            &meta.filename,
+                        );
+                    let safe_mime: String = meta
+                        .mime_type
+                        .chars()
+                        .filter(|c| *c != '\r' && *c != '\n')
+                        .collect();
+                    let mut hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nContent-Disposition: attachment; filename=\"{}\"\r\nX-Content-Type-Options: nosniff\r\nX-Omni-File-Id: {}\r\nX-Omni-File-Sha256: {}\r\nConnection: close\r\n\r\n",
+                        safe_mime,
+                        meta.size_bytes,
+                        safe_name,
+                        meta.file_id,
+                        meta.sha256
+                    );
+                    if let Some(origin) = headers.get("origin") {
+                        let allowed = ctx
+                            .config
+                            .file_download_allowed_origins
+                            .iter()
+                            .any(|o| o == "*" || o.eq_ignore_ascii_case(origin));
+                        if allowed {
+                            hdr = hdr.replace(
+                                "Connection: close\r\n\r\n",
+                                &format!(
+                                    "Access-Control-Allow-Origin: {}\r\nConnection: close\r\n\r\n",
+                                    origin
+                                ),
+                            );
+                        }
+                    }
+                    let w = reader.get_mut();
+                    if w.write_all(hdr.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let chunk_sz = crate::extension::file_uploads::DOWNLOAD_STREAM_CHUNK_BYTES;
+                    let mut offset: u64 = 0;
+                    let total = meta.size_bytes;
+                    while offset < total {
+                        let req_len = ((total - offset) as usize).min(chunk_sz);
+                        let ctx_chunk = ctx.clone();
+                        let fid = meta.file_id.clone();
+                        let chunk_res = tokio::task::spawn_blocking(move || {
+                            ctx_chunk.file_store.read_range(&fid, offset, req_len)
+                        })
+                        .await;
+                        match chunk_res {
+                            Ok(Ok(bytes)) if !bytes.is_empty() => {
+                                offset += bytes.len() as u64;
+                                if w.write_all(&bytes).await.is_err() {
+                                    return;
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                    let _ = w.flush().await;
+                    return;
+                }
+                Ok(Err((err_status, err_ct, err_hdrs, err_body))) => {
+                    let st_txt = match err_status {
+                        400 => "Bad Request",
+                        401 => "Unauthorized",
+                        403 => "Forbidden",
+                        404 => "Not Found",
+                        _ => "Error",
+                    };
+                    let mut out = format!(
+                        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                        err_status,
+                        st_txt,
+                        err_ct,
+                        err_body.len()
+                    );
+                    for (k, v) in err_hdrs {
+                        out.push_str(&format!("{}: {}\r\n", k, v));
+                    }
+                    out.push_str("\r\n");
+                    let w = reader.get_mut();
+                    let _ = w.write_all(out.as_bytes()).await;
+                    let _ = w.write_all(&err_body).await;
+                    let _ = w.flush().await;
+                    return;
+                }
+                Err(_) => return,
+            }
+        }
+
         let is_sse_route =
             method == "GET" && (path_base == "/api/events" || path_base == "/api/v1/events");
 
@@ -1075,6 +1177,95 @@ pub fn handle_stream<S: Read + Write>(stream: S, ctx: &ProductionGatewayContext)
         };
 
         let path_base = path.split('?').next().unwrap_or(&path);
+        let is_file_download_route = method == "GET"
+            && (path_base.starts_with("/api/v1/files/download/")
+                || path_base.starts_with("/api/files/download/"));
+        if is_file_download_route {
+            match ctx.authorize_file_download(&path, &headers) {
+                Ok(meta) => {
+                    let safe_name =
+                        crate::extension::file_uploads::sanitize_content_disposition_filename(
+                            &meta.filename,
+                        );
+                    let safe_mime: String = meta
+                        .mime_type
+                        .chars()
+                        .filter(|c| *c != '\r' && *c != '\n')
+                        .collect();
+                    let mut hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nContent-Disposition: attachment; filename=\"{}\"\r\nX-Content-Type-Options: nosniff\r\nX-Omni-File-Id: {}\r\nX-Omni-File-Sha256: {}\r\nConnection: close\r\n\r\n",
+                        safe_mime,
+                        meta.size_bytes,
+                        safe_name,
+                        meta.file_id,
+                        meta.sha256
+                    );
+                    if let Some(origin) = headers.get("origin") {
+                        let allowed = ctx
+                            .config
+                            .file_download_allowed_origins
+                            .iter()
+                            .any(|o| o == "*" || o.eq_ignore_ascii_case(origin));
+                        if allowed {
+                            hdr = hdr.replace(
+                                "Connection: close\r\n\r\n",
+                                &format!(
+                                    "Access-Control-Allow-Origin: {}\r\nConnection: close\r\n\r\n",
+                                    origin
+                                ),
+                            );
+                        }
+                    }
+                    let w = reader.get_mut();
+                    if w.write_all(hdr.as_bytes()).is_err() {
+                        return;
+                    }
+                    let chunk_sz = crate::extension::file_uploads::DOWNLOAD_STREAM_CHUNK_BYTES;
+                    let mut offset: u64 = 0;
+                    let total = meta.size_bytes;
+                    while offset < total {
+                        let req_len = ((total - offset) as usize).min(chunk_sz);
+                        match ctx.file_store.read_range(&meta.file_id, offset, req_len) {
+                            Ok(bytes) if !bytes.is_empty() => {
+                                offset += bytes.len() as u64;
+                                if w.write_all(&bytes).is_err() {
+                                    return;
+                                }
+                            }
+                            _ => break,
+                        }
+                    }
+                    let _ = w.flush();
+                    return;
+                }
+                Err((err_status, err_ct, err_hdrs, err_body)) => {
+                    let st_txt = match err_status {
+                        400 => "Bad Request",
+                        401 => "Unauthorized",
+                        403 => "Forbidden",
+                        404 => "Not Found",
+                        _ => "Error",
+                    };
+                    let mut out = format!(
+                        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
+                        err_status,
+                        st_txt,
+                        err_ct,
+                        err_body.len()
+                    );
+                    for (k, v) in err_hdrs {
+                        out.push_str(&format!("{}: {}\r\n", k, v));
+                    }
+                    out.push_str("\r\n");
+                    let w = reader.get_mut();
+                    let _ = w.write_all(out.as_bytes());
+                    let _ = w.write_all(&err_body);
+                    let _ = w.flush();
+                    return;
+                }
+            }
+        }
+
         let is_sse_route =
             method == "GET" && (path_base == "/api/events" || path_base == "/api/v1/events");
 

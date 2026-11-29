@@ -94,6 +94,14 @@ pub trait RegistryStorageBackend: Send + Sync {
     fn delete_oauth_token(&self, _server_name: &str) -> Option<OAuthTokenRecord> {
         None
     }
+    // --- v7.0.0 Built-in OAuth 2.1 AS Encrypted Token Store (`omni_oauth_as_tokens`) ---
+    fn save_oauth_as_token(&self, _token_id: &str, _ciphertext: &str, _expires_at: f64) {}
+    fn get_oauth_as_token(&self, _token_id: &str) -> Option<(String, f64)> {
+        None
+    }
+    fn delete_oauth_as_token(&self, _token_id: &str) -> Option<(String, f64)> {
+        None
+    }
     fn save_upstream_callback(&self, _cb: &PendingUpstreamCallback) {}
     fn load_all_upstream_callbacks(&self) -> Vec<PendingUpstreamCallback> {
         Vec::new()
@@ -140,6 +148,7 @@ struct StoreState {
     mcp_tasks: BTreeMap<String, McpTaskRecord>,
     oauth_flows: BTreeMap<String, OAuthFlowRecord>,
     oauth_tokens: BTreeMap<String, OAuthTokenRecord>,
+    oauth_as_tokens: BTreeMap<String, (String, f64)>,
     upstream_callbacks: BTreeMap<String, PendingUpstreamCallback>,
     file_blobs: BTreeMap<String, FileBlobRecord>,
     file_blob_chunks: BTreeMap<String, BTreeMap<u32, Vec<u8>>>,
@@ -169,6 +178,7 @@ impl WalRegistryStore {
                 mcp_tasks: BTreeMap::new(),
                 oauth_flows: BTreeMap::new(),
                 oauth_tokens: BTreeMap::new(),
+                oauth_as_tokens: BTreeMap::new(),
                 upstream_callbacks: BTreeMap::new(),
                 file_blobs: BTreeMap::new(),
                 file_blob_chunks: BTreeMap::new(),
@@ -411,6 +421,26 @@ impl WalRegistryStore {
                                             entry.get("data").and_then(|d| d.as_str())
                                         {
                                             guard.oauth_tokens.remove(srv);
+                                        }
+                                    } else if op == "SAVE_OAUTH_AS_TOKEN" {
+                                        if let Some(d) = entry.get("data") {
+                                            if let (Some(id), Some(ct)) = (
+                                                d.get("token_id").and_then(|v| v.as_str()),
+                                                d.get("ciphertext").and_then(|v| v.as_str()),
+                                            ) {
+                                                let exp = d
+                                                    .get("expires_at")
+                                                    .and_then(|v| v.as_f64())
+                                                    .unwrap_or(0.0);
+                                                guard
+                                                    .oauth_as_tokens
+                                                    .insert(id.to_string(), (ct.to_string(), exp));
+                                            }
+                                        }
+                                    } else if op == "DELETE_OAUTH_AS_TOKEN" {
+                                        if let Some(id) = entry.get("data").and_then(|d| d.as_str())
+                                        {
+                                            guard.oauth_as_tokens.remove(id);
                                         }
                                     } else if op == "SAVE_UPSTREAM_CALLBACK" {
                                         if let Some(c_val) = entry.get("data") {
@@ -910,6 +940,40 @@ impl RegistryStorageBackend for WalRegistryStore {
         removed
     }
 
+    fn save_oauth_as_token(&self, token_id: &str, ciphertext: &str, expires_at: f64) {
+        let mut guard = self.state.write().unwrap();
+        guard
+            .oauth_as_tokens
+            .insert(token_id.to_string(), (ciphertext.to_string(), expires_at));
+        self.append_wal_and_maybe_compact(
+            "SAVE_OAUTH_AS_TOKEN",
+            json!({
+                "token_id": token_id,
+                "ciphertext": ciphertext,
+                "expires_at": expires_at,
+            }),
+            &mut guard,
+        );
+    }
+
+    fn get_oauth_as_token(&self, token_id: &str) -> Option<(String, f64)> {
+        let guard = self.state.read().unwrap();
+        guard.oauth_as_tokens.get(token_id).cloned()
+    }
+
+    fn delete_oauth_as_token(&self, token_id: &str) -> Option<(String, f64)> {
+        let mut guard = self.state.write().unwrap();
+        let removed = guard.oauth_as_tokens.remove(token_id);
+        if removed.is_some() {
+            self.append_wal_and_maybe_compact(
+                "DELETE_OAUTH_AS_TOKEN",
+                JsonValue::from(token_id),
+                &mut guard,
+            );
+        }
+        removed
+    }
+
     fn save_upstream_callback(&self, cb: &PendingUpstreamCallback) {
         let mut guard = self.state.write().unwrap();
         guard
@@ -1049,6 +1113,7 @@ impl SqliteRegistryBackend {
         CREATE INDEX IF NOT EXISTS idx_mcp_tasks_status_expires ON mcp_tasks (status, expires_at);
         CREATE TABLE IF NOT EXISTS oauth_flows (state TEXT PRIMARY KEY, expires_at REAL NOT NULL, payload TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS oauth_tokens (server_name TEXT PRIMARY KEY, payload TEXT NOT NULL, updated_at REAL NOT NULL);
+        CREATE TABLE IF NOT EXISTS omni_oauth_as_tokens (token_id TEXT PRIMARY KEY, ciphertext TEXT NOT NULL, expires_at REAL NOT NULL);
         CREATE TABLE IF NOT EXISTS upstream_callbacks (request_id TEXT PRIMARY KEY, payload TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS file_blobs (file_id TEXT PRIMARY KEY, expires_at REAL NOT NULL, payload TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS file_blob_chunks (file_id TEXT NOT NULL, chunk_idx INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (file_id, chunk_idx));
@@ -1564,6 +1629,40 @@ impl RegistryStorageBackend for SqliteRegistryBackend {
         existing
             .and_then(|p| JsonValue::parse(&p).ok())
             .and_then(|j| OAuthTokenRecord::from_json(&j))
+    }
+
+    fn save_oauth_as_token(&self, token_id: &str, ciphertext: &str, expires_at: f64) {
+        let conn = self.conn.lock().unwrap();
+        let _ = conn.execute(
+            "INSERT OR REPLACE INTO omni_oauth_as_tokens (token_id, ciphertext, expires_at) VALUES (?1, ?2, ?3)",
+            rusqlite::params![token_id, ciphertext, expires_at],
+        );
+    }
+
+    fn get_oauth_as_token(&self, token_id: &str) -> Option<(String, f64)> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT ciphertext, expires_at FROM omni_oauth_as_tokens WHERE token_id = ?1",
+            rusqlite::params![token_id],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?)),
+        )
+        .ok()
+    }
+
+    fn delete_oauth_as_token(&self, token_id: &str) -> Option<(String, f64)> {
+        let conn = self.conn.lock().unwrap();
+        let existing = conn
+            .query_row(
+                "SELECT ciphertext, expires_at FROM omni_oauth_as_tokens WHERE token_id = ?1",
+                rusqlite::params![token_id],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?)),
+            )
+            .ok();
+        let _ = conn.execute(
+            "DELETE FROM omni_oauth_as_tokens WHERE token_id = ?1",
+            rusqlite::params![token_id],
+        );
+        existing
     }
 
     fn delete_oauth_token(&self, server_name: &str) -> Option<OAuthTokenRecord> {

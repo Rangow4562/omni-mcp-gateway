@@ -420,6 +420,9 @@ impl StdioUpstreamSession {
                                                     params_owned,
                                                     policy_for_reply,
                                                     reverse_timeout_ms,
+                                                    Some(
+                                                        crate::models::LATEST_MCP_PROTOCOL_VERSION,
+                                                    ),
                                                 )
                                             } else {
                                                 json!({

@@ -1,4 +1,4 @@
-// OmniMCP Code Mode v6.8.5 — Canonical Patterns
+// OmniMCP Code Mode v7.0.0 — Canonical Patterns
 // Always invoke tools via `codemode.<service>.<tool>(args)`.
 
 // Pattern 1: Parallel fan-out + in-sandbox projection

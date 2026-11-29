@@ -1,0 +1,20 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: omni-mcp
+spec:
+  template:
+    spec:
+      containers:
+        - name: omni-mcp
+          env:
+            - name: OMNI_REQUIRE_MCP_AUTH
+              value: "true"
+            - name: OMNI_OAUTH_AUTHORIZATION_SERVERS
+              value: "https://keycloak.example.com/realms/omni"
+            - name: OMNI_OIDC_ISSUER
+              value: "https://keycloak.example.com/realms/omni"
+            - name: OMNI_OIDC_JWKS_URI
+              value: "https://keycloak.example.com/realms/omni/protocol/openid-connect/certs"
+            - name: OMNI_OIDC_AUDIENCE
+              value: "https://mcp.example.com"

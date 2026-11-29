@@ -503,7 +503,7 @@ impl OmniMCPServer {
                     }
                 }
 
-                let capabilities = build_server_capabilities(&cfg, cap_scope);
+                let capabilities = build_server_capabilities(&cfg, cap_scope, negotiated);
                 RPCResponse::ok(
                     request.id.clone(),
                     json!({
@@ -596,19 +596,72 @@ impl OmniMCPServer {
             ),
             "tasks/cancel" => self.handle_tasks_cancel(request, group_slug, server_scope),
             "sampling/createMessage" | "elicitation/create" => {
+                let is_deprecated_2026 = request.method == "sampling/createMessage"
+                    && requested_proto
+                        .map(|v| v >= crate::models::LATEST_MCP_PROTOCOL_VERSION)
+                        .unwrap_or(false);
+                if is_deprecated_2026 {
+                    crate::logging::log_info(
+                        "[WARN][deprecation:2026-07-28] inbound sampling/createMessage invoked under 2026-07-28",
+                    );
+                    if let Some(audit) = self.gateway.audit_store.as_ref() {
+                        audit.record_invocation(
+                            caller_actor,
+                            "mcp.deprecation",
+                            "sampling/createMessage",
+                            &json!({
+                                "protocolVersion": requested_proto.unwrap_or(crate::models::LATEST_MCP_PROTOCOL_VERSION),
+                                "strict": cfg.strict_2026_deprecations,
+                            }),
+                            "warning",
+                            0,
+                        );
+                    }
+                    if cfg.strict_2026_deprecations {
+                        return RPCResponse::err(
+                            request.id.clone(),
+                            RPCError::new(
+                                METHOD_NOT_FOUND,
+                                "Method 'sampling/createMessage' is deprecated in MCP 2026-07-28 and disabled by OMNI_STRICT_2026_DEPRECATIONS=true",
+                            ),
+                        );
+                    }
+                }
                 let server_name = request.params.get("server").and_then(|s| s.as_str());
                 let policy = server_name
                     .and_then(|name| self.cache.get_server_arc(name))
                     .map(|srv| srv.sampling_elicitation_policy.clone())
                     .unwrap_or(SamplingElicitationPolicy::Deny);
-                apply_sampling_elicitation_policy(
+                let mut resp = apply_sampling_elicitation_policy(
                     request.id.clone(),
                     &request.method,
                     &policy,
                     server_name,
                     None,
                     &request.params,
-                )
+                );
+                if is_deprecated_2026 {
+                    if let Some(ref mut result_val) = resp.result {
+                        if result_val.is_object() {
+                            if let Some(meta) = result_val.get_mut("_meta") {
+                                meta.insert(
+                                    "deprecationWarning",
+                                    JsonValue::from(
+                                        "sampling/createMessage is deprecated in MCP 2026-07-28",
+                                    ),
+                                );
+                            } else {
+                                result_val.insert(
+                                    "_meta",
+                                    json!({
+                                        "deprecationWarning": "sampling/createMessage is deprecated in MCP 2026-07-28"
+                                    }),
+                                );
+                            }
+                        }
+                    }
+                }
+                resp
             }
             "tools/call" => {
                 let tool_name = request
@@ -698,6 +751,9 @@ impl OmniMCPServer {
             "mimeType": "application/typescript",
             "description": "Auto-generated `declare namespace codemode` TypeScript definitions for all enabled OmniMCP tools."
         }));
+        if crate::config::get_config().enable_apps_extension {
+            resources.extend(crate::extension::mcp_apps::list_mcp_app_resources());
+        }
 
         // 2. Per-server IDL and schema resources
         for s in servers {
@@ -1283,6 +1339,31 @@ impl OmniMCPServer {
                 )
             }
         };
+
+        if uri.starts_with("ui://omni/") {
+            if !crate::config::get_config().enable_apps_extension {
+                return RPCResponse::err(
+                    request.id.clone(),
+                    RPCError::new(
+                        INVALID_PARAMS,
+                        "MCP Apps extension (OMNI_ENABLE_APPS_EXTENSION) is disabled",
+                    ),
+                );
+            }
+            return match crate::extension::mcp_apps::read_mcp_app_resource(uri) {
+                Some(content_item) => RPCResponse::ok(
+                    request.id.clone(),
+                    json!({
+                        "contents": [content_item],
+                        "resultType": "complete"
+                    }),
+                ),
+                None => RPCResponse::err(
+                    request.id.clone(),
+                    RPCError::new(INVALID_PARAMS, format!("Unknown MCP App UI URI: {}", uri)),
+                ),
+            };
+        }
 
         if uri.starts_with("skill://") {
             let scope = SkillAccessScope {
@@ -2114,16 +2195,20 @@ impl OmniMCPServer {
                 },
             ) {
                 Ok(TaskDispatchOutcome::PromotedAsync(task)) => {
-                    return RPCResponse::ok(
-                        request.id.clone(),
-                        json!({
-                            "resultType": "task",
-                            "taskId": task.task_id,
-                            "status": task.status.as_str(),
-                            "pollInterval": task.poll_interval_ms as i64,
-                            "statusMessage": task.status_message.unwrap_or_else(|| "Task running".to_string())
-                        }),
-                    );
+                    let mut res = json!({
+                        "resultType": "task",
+                        "taskId": task.task_id,
+                        "status": task.status.as_str(),
+                        "pollInterval": task.poll_interval_ms as i64,
+                        "statusMessage": task.status_message.unwrap_or_else(|| "Task running".to_string())
+                    });
+                    if client_caps.apps && cfg.enable_apps_extension {
+                        crate::extension::mcp_apps::attach_mcp_app_ui_meta(
+                            &mut res,
+                            crate::extension::mcp_apps::UI_URI_TASK_DRAWER,
+                        );
+                    }
+                    return RPCResponse::ok(request.id.clone(), res);
                 }
                 Ok(TaskDispatchOutcome::CompletedSync(val)) => {
                     RPCResponse::ok(request.id.clone(), val)
@@ -2190,6 +2275,7 @@ impl OmniMCPServer {
                 token_url: format!("{}/oauth/token", upstream_url.trim_end_matches('/')),
                 client_id: "omni-mcp-gateway".to_string(),
                 redirect_uri,
+                expected_issuer: None,
                 created_at: now_ts,
                 expires_at: now_ts + 600.0,
             });
@@ -2674,16 +2760,20 @@ impl OmniMCPServer {
                 },
             ) {
                 Ok(TaskDispatchOutcome::PromotedAsync(task)) => {
-                    return RPCResponse::ok(
-                        request.id.clone(),
-                        json!({
-                            "resultType": "task",
-                            "taskId": task.task_id,
-                            "status": task.status.as_str(),
-                            "pollInterval": task.poll_interval_ms as i64,
-                            "statusMessage": task.status_message.unwrap_or_else(|| "Task running".to_string())
-                        }),
-                    );
+                    let mut res = json!({
+                        "resultType": "task",
+                        "taskId": task.task_id,
+                        "status": task.status.as_str(),
+                        "pollInterval": task.poll_interval_ms as i64,
+                        "statusMessage": task.status_message.unwrap_or_else(|| "Task running".to_string())
+                    });
+                    if client_caps.apps && cfg.enable_apps_extension {
+                        crate::extension::mcp_apps::attach_mcp_app_ui_meta(
+                            &mut res,
+                            crate::extension::mcp_apps::UI_URI_TASK_DRAWER,
+                        );
+                    }
+                    return RPCResponse::ok(request.id.clone(), res);
                 }
                 Ok(TaskDispatchOutcome::CompletedSync(val)) => {
                     let is_approval =
@@ -2804,6 +2894,12 @@ impl OmniMCPServer {
                 resp_obj.insert("taskId", JsonValue::from(frame.execution_id.as_str()));
             }
         }
+        if is_approval && client_caps.apps && cfg.enable_apps_extension {
+            crate::extension::mcp_apps::attach_mcp_app_ui_meta(
+                &mut resp_obj,
+                crate::extension::mcp_apps::UI_URI_APPROVAL_CARD,
+            );
+        }
 
         RPCResponse::ok(request.id.clone(), resp_obj)
     }
@@ -2838,6 +2934,26 @@ impl OmniMCPServer {
         let gen = self
             .gateway
             .generate_codemode_types(server_filter, search_query);
+        if server_filter.is_some() || search_query.is_some() {
+            let full_gen = self.gateway.generate_codemode_types(None, None);
+            crate::telemetry::global_token_savings().record(
+                "bm25_typegen",
+                server_filter,
+                None,
+                None,
+                full_gen.typescript_bytes,
+                gen.typescript_bytes,
+            );
+        } else {
+            crate::telemetry::global_token_savings().record(
+                "bm25_typegen",
+                None,
+                None,
+                None,
+                gen.typescript_bytes,
+                gen.typescript_bytes,
+            );
+        }
         let payload = gen.to_json();
 
         RPCResponse::ok(
@@ -2928,18 +3044,24 @@ impl OmniMCPServer {
             .simulate_codemode(code, None, cfg, caller_actor, user_token);
         let payload = report.to_json();
 
-        RPCResponse::ok(
-            request.id.clone(),
-            json!({
-                "content": [
-                    {
-                        "type": "text",
-                        "text": payload.to_string_pretty()
-                    }
-                ],
-                "resultType": "complete",
-                "isError": false
-            }),
-        )
+        let mut resp_obj = json!({
+            "content": [
+                {
+                    "type": "text",
+                    "text": payload.to_string_pretty()
+                }
+            ],
+            "resultType": "complete",
+            "isError": false
+        });
+        let client_caps = ClientCapabilitiesMeta::from_params(&request.params);
+        if client_caps.apps && crate::config::get_config().enable_apps_extension {
+            crate::extension::mcp_apps::attach_mcp_app_ui_meta(
+                &mut resp_obj,
+                crate::extension::mcp_apps::UI_URI_CODEMODE_DST,
+            );
+        }
+
+        RPCResponse::ok(request.id.clone(), resp_obj)
     }
 }

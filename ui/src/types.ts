@@ -241,3 +241,23 @@ export interface McpTaskItem {
   updated_at: number;
   expires_at: number;
 }
+
+export interface TokenSavingsBucket {
+  raw_tokens: number;
+  emitted_tokens: number;
+  saved_tokens: number;
+  savings_percent: number;
+  calls: number;
+}
+
+export interface TokenSavingsResponse {
+  raw_tokens: number;
+  emitted_tokens: number;
+  saved_tokens: number;
+  savings_percent: number;
+  calls: number;
+  by_surface: Record<string, TokenSavingsBucket>;
+  by_group: Record<string, TokenSavingsBucket>;
+  by_skill: Record<string, TokenSavingsBucket>;
+  by_task: Record<string, TokenSavingsBucket>;
+}

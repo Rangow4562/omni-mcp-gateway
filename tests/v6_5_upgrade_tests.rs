@@ -1636,6 +1636,7 @@ fn test_v6_5_otlp_background_batch_worker() {
 fn test_v6_5_rest_oauth_pkce_import_wizard_and_migration() {
     let dir = temp_test_dir("omni_v65_rest_wizard");
     let ctx = ProductionGatewayContext::new(Some(OmniConfig {
+        env: "development".to_string(),
         data_dir: dir.clone(),
         secrets_dir: std::path::PathBuf::from(&dir).join("secrets"),
         demo_seed: true,

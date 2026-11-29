@@ -1,0 +1,22 @@
+# AWS EKS preset — Amazon S3 (or S3-compatible R2/MinIO) blob storage + NGINX/ALB Ingress
+gateway:
+  publicBaseUrl: "https://mcp.aws.example.com"
+  enableFileUploadsExtension: true
+
+fileStorage:
+  backend: s3
+  existingSecret: omni-mcp-s3-creds
+  s3:
+    endpoint: "https://s3.us-east-1.amazonaws.com"
+    bucket: "omni-mcp-artifacts-prod"
+    region: "us-east-1"
+
+ingress:
+  enabled: true
+  className: nginx
+  host: mcp.aws.example.com
+  tlsSecretName: omni-mcp-eks-tls
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"

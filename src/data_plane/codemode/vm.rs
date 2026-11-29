@@ -152,6 +152,14 @@ impl CodeModeExecutor {
             Ok((val, _cf)) => {
                 let eval_us = t_eval.elapsed().as_micros() as u64;
                 let output_bytes = val.to_string_compact().len();
+                crate::telemetry::global_token_savings().record(
+                    "codemode",
+                    None,
+                    None,
+                    Some(&exec_ulid),
+                    vm.intermediate_bytes_processed.max(output_bytes),
+                    output_bytes,
+                );
                 CodeOutput {
                     status: FeatureStatus::Ok.as_str().to_string(),
                     feature_status: FeatureStatus::Ok,

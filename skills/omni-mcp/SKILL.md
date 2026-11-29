@@ -1,9 +1,9 @@
 ---
 name: omni-mcp
-description: Discover, inspect, and invoke enterprise microservices and MCP tools through the OmniMCP Gateway v6.8.5 with response projection, batch execution, SEP-2640 Skills, Tasks GA, Elicitation, and Streaming File Uploads.
+description: Discover, inspect, and invoke enterprise microservices and MCP tools through the OmniMCP Gateway v7.0.0 with response projection, batch execution, SEP-2640 Skills, Tasks GA, Elicitation, MCP Apps, and Streaming File Uploads/Downloads.
 ---
 
-# OmniMCP Gateway Skill (`v6.8.5`)
+# OmniMCP Gateway Skill (`v7.0.0`)
 
 Use this skill whenever you interact with an OmniMCP Gateway over stdio (`omni-gateway --stdio`) or Streamable HTTP (`/omni/mcp`, `/groups/<slug>/mcp`, `/<service>/mcp`).
 
@@ -38,15 +38,17 @@ See `references/mcp-tools.md` for full parameter schemas and examples.
 ## 3. MCP Resources, Prompts, Skills, Tasks & Elicitation
 
 - **Resources (`resources/list`, `resources/read`, `resources/templates/list`, `resources/directory/read`)**:
-  - `omni://catalog/servers` — live service catalog
-  - `omni://audit/merkle` — SHA-256 Merkle audit head & verification metadata
+  - `omni://audit/merkle-head` — SHA-256 Merkle audit head & compliance verification metadata
+  - `omni://codemode/types.d.ts` — auto-generated `declare namespace codemode` TypeScript definitions
+  - `omni://services/<name>/idl` & `omni://services/<name>/schema` — per-service IDL specs and JSON tool schemas
+  - `ui://omni/approval-card`, `ui://omni/task-drawer`, `ui://omni/codemode-dst` — MCP Apps (`text/html;profile=mcp-app`) inline Governance Studio UIs
   - `skill://<slug>/SKILL.md` & `skill://<slug>/<path>` — SEP-2640 skill bundles
   - `ext://<server>/<uri>` — proxied external MCP resources (strictly scoped under `/groups/<slug>/mcp`)
 - **Prompts (`prompts/list`, `prompts/get`)**: Federated external prompts exposed as `<server>:<prompt_name>`.
 - **Skills (`skills/list`, `skills/get`)**: Curated skills and auto-synthesized Tool Group playbooks with deterministic `manifest_sha256`.
 - **Tasks GA (`tasks/get`, `tasks/update`, `tasks/cancel`)**: Passing `task: { ttl: 60000 }` on `tools/call` promotes calls exceeding `OMNI_TASK_SYNC_GRACE_MS` (default `250ms`) to durable background tasks returning `resultType: "task"` and `taskId`.
 - **Elicitation (`form` / `url`)**: Upstream or governance-triggered `elicitation/create` requests route to the Approval & Elicitation Inbox and resolve via `tasks/update` or REST `/api/v1/callbacks/<id>`.
-- **Streaming File Uploads (`x-mcp-file`)**: Binary payloads upload via `PUT/POST /api/files/upload/<id>` and pass opaque file handles to tools without base64 bloat.
+- **Streaming File Uploads & Downloads (`x-mcp-file`)**: Binary payloads upload via `PUT/POST /api/v1/files/upload/<id>` and stream out in 256 KiB chunks via `GET /api/v1/files/download/<id>?token=<exp.hmac>` without base64 bloat or RAM spikes.
 
 ## 4. Error Handling & Remediation
 

@@ -12,6 +12,7 @@ pub mod auth;
 pub mod http_codec;
 pub mod listener;
 pub mod mcp_router;
+pub mod oauth_as;
 pub mod rest_api;
 pub mod sse;
 
@@ -133,6 +134,7 @@ pub struct OAuthPendingFlow {
     pub token_endpoint: String,
     pub client_id: String,
     pub scope: String,
+    pub expected_issuer: Option<String>,
     pub created_at: f64,
 }
 

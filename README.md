@@ -154,7 +154,7 @@ npx -y @rangow2260/omni-mcp aifx mcp simulate --code "const res = await codemode
 
 ### 2. Native Pre-Built Binaries by Operating System
 
-All binaries (plus `omni-*`, `aifx-*`, `omni-mcp-skills-and-plugins-v6.8.5.{tar.gz,zip}`, Cargo SBOMs, and `SHA256SUMS`) are published on the [v6.8.5 GitHub Release](https://github.com/Rangow4562/omni-mcp-gateway/releases/tag/v6.8.5):
+All binaries (plus `omni-*`, `aifx-*`, `omni-mcp-skills-and-plugins-v7.0.0.{tar.gz,zip}`, Cargo SBOMs, and `SHA256SUMS`) are published on the [v7.0.0 GitHub Release](https://github.com/Rangow4562/omni-mcp-gateway/releases/tag/v7.0.0):
 
 | Operating System | Architecture | Target Triple | Release Binary Asset |
 | :--- | :--- | :--- | :--- |
@@ -168,48 +168,48 @@ All binaries (plus `omni-*`, `aifx-*`, `omni-mcp-skills-and-plugins-v6.8.5.{tar.
 #### 🍎 macOS (Apple Silicon & Intel)
 ```bash
 # Apple Silicon (ARM64)
-curl -fL https://github.com/Rangow4562/omni-mcp-gateway/releases/download/v6.8.5/omni-gateway-darwin-arm64 -o omni-gateway
+curl -fL https://github.com/Rangow4562/omni-mcp-gateway/releases/download/v7.0.0/omni-gateway-darwin-arm64 -o omni-gateway
 chmod +x omni-gateway && ./omni-gateway --stdio
 
 # Intel (x64)
-curl -fL https://github.com/Rangow4562/omni-mcp-gateway/releases/download/v6.8.5/omni-gateway-darwin-x64 -o omni-gateway
+curl -fL https://github.com/Rangow4562/omni-mcp-gateway/releases/download/v7.0.0/omni-gateway-darwin-x64 -o omni-gateway
 chmod +x omni-gateway && ./omni-gateway --stdio
 ```
 
 #### 🐧 Linux (`x86_64` & ARM64)
 ```bash
 # Linux x64
-curl -fL https://github.com/Rangow4562/omni-mcp-gateway/releases/download/v6.8.5/omni-gateway-linux-x64 -o omni-gateway
+curl -fL https://github.com/Rangow4562/omni-mcp-gateway/releases/download/v7.0.0/omni-gateway-linux-x64 -o omni-gateway
 chmod +x omni-gateway && ./omni-gateway --stdio
 
 # Linux ARM64
-curl -fL https://github.com/Rangow4562/omni-mcp-gateway/releases/download/v6.8.5/omni-gateway-linux-arm64 -o omni-gateway
+curl -fL https://github.com/Rangow4562/omni-mcp-gateway/releases/download/v7.0.0/omni-gateway-linux-arm64 -o omni-gateway
 chmod +x omni-gateway && ./omni-gateway --stdio
 ```
 
 #### 🪟 Windows (PowerShell — x64 & ARM64)
 ```powershell
 # Windows x64
-Invoke-WebRequest -Uri "https://github.com/Rangow4562/omni-mcp-gateway/releases/download/v6.8.5/omni-gateway-win32-x64.exe" -OutFile "omni-gateway.exe"
+Invoke-WebRequest -Uri "https://github.com/Rangow4562/omni-mcp-gateway/releases/download/v7.0.0/omni-gateway-win32-x64.exe" -OutFile "omni-gateway.exe"
 .\omni-gateway.exe --stdio
 
 # Windows ARM64
-Invoke-WebRequest -Uri "https://github.com/Rangow4562/omni-mcp-gateway/releases/download/v6.8.5/omni-gateway-win32-arm64.exe" -OutFile "omni-gateway.exe"
+Invoke-WebRequest -Uri "https://github.com/Rangow4562/omni-mcp-gateway/releases/download/v7.0.0/omni-gateway-win32-arm64.exe" -OutFile "omni-gateway.exe"
 .\omni-gateway.exe --stdio
 ```
 
 #### 🐳 Docker & Build from Source
 ```bash
-# Docker (production container with UI & full v6.8.5 feature set)
-docker build -t omni-mcp:v6.8.5 .
-docker run --rm -e OMNI_AUTH_SECRET="your-secret" -p 8080:8080 omni-mcp:v6.8.5
+# Docker (production container with UI & full v7.0.0 feature set)
+docker build -t omni-mcp:v7.0.0 .
+docker run --rm -e OMNI_AUTH_SECRET="your-secret" -p 8080:8080 omni-mcp:v7.0.0
 
 # Build from source (Any OS with Rust 1.75+)
 cargo build --release --locked --features "os-csprng,tls-rustls,async-runtime,storage-sqlite,storage-postgres,sandbox-wasm,process-containment,transport-http,transport-grpc"
 ./target/release/omni-gateway --stdio
 ```
 
-### 3. Universal CLI/Coding-Agent Skills & Enterprise Plugin (`v6.8.5`)
+### 3. Universal CLI/Coding-Agent Skills & Enterprise Plugin (`v7.0.0`)
 
 Install the 4 bundled skills (`omni-mcp`, `omni-codemode`, `omni-cli`, `omni-enterprise`) and native **Standard** or **Enterprise** plugins into **Claude Code, Antigravity, Gemini CLI, Codex, Cursor, VS Code / GitHub Copilot, Windsurf, Cline, OpenCode**, or any agent supporting `.agents/skills`:
 
@@ -284,13 +284,13 @@ omni plugin verify ./dist/mdm-bundle
 | :--- | :--- | :--- | :--- | :--- |
 | **800+ Servers / 5000+ Tools** | Gateway scales to enterprise volume without context exhaustion | Copy-on-Write `Arc<BTreeMap>` routing table + WAL storage | **Verified Baseline** | `tests/integration_tests.rs::test_scale_benchmark_routing` |
 | **Control vs Data Plane** | Centralized Registry (Control) vs Proxy Gateway (Data) | Decoupled `omni_mcp::control_plane` & `omni_mcp::data_plane` | **Verified Architecture** | `tests/integration_tests.rs::test_registry_to_gateway_sync` |
-| **AutoCrawler** | Periodic workflow scanning IDL registry and native heartbeats | In-process `AutoCrawler` discovery engine with Protobuf/Thrift/OpenAPI parsers | **Verified Architecture** | `src/control_plane/autocrawler.rs::tests::test_crawler_run` |
-| **Universal IDL Support** | Ingest gRPC, Thrift, and REST specifications | Protobuf v2/v3, Thrift AST, OpenAPI 3.1 & Swagger 2.0 parsers | **v3.0 Upgrade** | `src/control_plane/autocrawler.rs::tests::test_parse_openapi` |
-| **Disabled by Default** | Discovery doesn't imply exposure; tools require review & approval | Strict `ToolStatus::Disabled` state machine; requires explicit enablement | **Verified Principle** | `src/control_plane/registry.rs::tests::test_tool_status_default` |
+| **AutoCrawler** | Periodic workflow scanning IDL registry and native heartbeats | In-process `AutoCrawler` discovery engine with Protobuf/Thrift/OpenAPI parsers | **Verified Architecture** | `src/control_plane/crawler.rs` |
+| **Universal IDL Support** | Ingest gRPC, Thrift, and REST specifications | Protobuf v2/v3, Thrift AST, OpenAPI 3.1 & Swagger 2.0 parsers | **v3.0 Upgrade** | `src/control_plane/crawler.rs` |
+| **Disabled by Default** | Discovery doesn't imply exposure; tools require review & approval | Strict `ToolStatus::Disabled` state machine; requires explicit enablement | **Verified Principle** | `src/control_plane/registry.rs` |
 | **Diffs & Rollback** | Tool edits trigger diffs requiring approval; supports rollback | Versioned `ConfigDiff` engine with approval gates and rollback | **Verified Feature** | `tests/integration_tests.rs::test_config_diff_and_rollback` |
 | **Dynamic Routing** | Materializes virtual servers at `/<service-name>/mcp` without redeploy | Dynamic HTTP/1.1 dispatch table refreshed on background cadence | **Verified Data Plane** | `tests/integration_tests.rs::test_http_gateway_server` |
-| **Wire Translation** | Translates JSON-RPC to HTTP, gRPC, and simulated RPC wire formats | `HttpDownstreamClient` pure-`std` live HTTP/1.1 transport (`transport-http`) + in-memory RPC envelope framing | **v4.7 Live HTTP + Simulated RPC** | `tests/integration_tests.rs::test_http_transport_downstream_real_wire` |
-| **Mesh Delegation** | Downstream calls routed via service mesh sidecars | `HttpDownstreamClient` for real HTTP endpoints + simulated mesh sidecar adapter | **v4.7 Live HTTP + Mesh Simulator** | `tests/integration_tests.rs::test_downstream_delegation` |
+| **Wire Translation** | Translates JSON-RPC to HTTP, gRPC/Connect-RPC, and streaming file envelopes | Live HTTP/1.1 REST verbs/templates (`transport-http`), HTTP/2 gRPC & Connect-RPC (`transport-grpc`), and 256 KiB chunked streaming files | **v7.0 Live Wire** | `tests/integration_tests.rs::test_http_transport_downstream_real_wire` |
+| **Mesh Delegation** | Downstream calls routed via service mesh sidecars with resilience | Live `HttpDownstreamClient` + per-service circuit breaker, canary traffic splitting, and streaming pass-through | **v7.0 Live Mesh** | `tests/integration_tests.rs::test_downstream_delegation` |
 | **Security & ABAC** | Server/tool charter policies for humans, services, agents; PII redaction | `SecurityCharterEngine` + DFA `PIIRedactor` (with API key redaction) | **Verified Security Model** | `src/data_plane/security.rs::tests::test_pii_redaction` |
 | **Omni MCP Discovery** | Proxy enabling incremental discovery via standard tools | `OmniMCPServer` with Okapi BM25 ranking + `recommend_tools` + `explain_error` | **v4.6 Upgrade** | `tests/integration_tests.rs::test_bm25_intent_ranking` |
 | **MCP Resources & Prompts** | Full resource catalog and diagnostic runbooks | `resources/list`, `resources/read`, `prompts/list`, `prompts/get` | **v3.0 Upgrade** | `tests/integration_tests.rs::test_v5_0_protocol_conformance_2026_07_28` |
@@ -298,7 +298,7 @@ omni plugin verify ./dist/mdm-bundle
 | **Canary & Resilient Fallback** | Safe progressive rollouts and fault-tolerant fallbacks | Percentage weighted traffic routing + automatic fallback execution | **v3.0 Upgrade** | `src/data_plane/gateway.rs::tests::test_canary_routing` |
 | **Cryptographic Audit** | Tamper-evident immutable ledger for enterprise compliance | Zero-dependency FIPS 180-4 SHA-256 Merkle chained audit store + SQLite `AuditSink` | **v6.0 Upgrade** | `src/storage/audit_log.rs::tests::test_merkle_chain_integrity` |
 | **Streamable HTTP & SSE** | MCP transport over standard HTTP POST/GET and SSE telemetry | Streamable HTTP on `/omni/mcp` & `/<service>/mcp`, `/api/v1/events` SSE, opt-in legacy `/sse` | **v6.0 Upgrade** | `tests/integration_tests.rs::test_v5_0_protocol_conformance_2026_07_28` |
-| **Response Projection** | GraphQL-like nested path array trimming response in runtime | `ResponseProjectionEngine` supporting nested keys, `items[].field`, and `*` | **Verified Token Optimization** | `src/data_plane/response_projection.rs::tests::test_projection` |
+| **Response Projection** | GraphQL-like nested path array trimming response in runtime | `ResponseProjectionEngine` supporting nested keys, `items[].field`, `*`, and live Token ROI telemetry | **Verified Token Optimization** | `src/data_plane/projection.rs` |
 | **Code Mode (`aifx`)** | CLI for coding agents: `mcp list`, `mcp search`, `mcp call` | Native `omni` and `aifx` Rust binaries + `mcp bench` micro-benchmark | **Verified CLI Interface** | `tests/integration_tests.rs::test_cli_subcommands` |
 | **Resilience & Caching** | Enterprise fault tolerance and sub-millisecond tail latency | `CircuitBreakerRegistry` + `SemanticResponseCache` + Batch JSON-RPC | **Verified Data Plane** | `src/data_plane/gateway.rs::tests::test_circuit_breaker` |
 | **Registry & Fleet UI** | Web interfaces for reviewing configs, diffs, tool groups, and Code Mode | React 18 + Vite application served from `ui/dist` at `/` + Playwright E2E | **v6.0 Fleet & Studio UI** | `ui/tests/e2e/fleet.spec.ts` |
@@ -312,6 +312,9 @@ omni plugin verify ./dist/mdm-bundle
 | **Speculative 0-Turn Types** | Eliminate discovery round-trip on initial agent turn | Sub-ms Okapi BM25 ($k_1=1.2, b=0.75$) routing pre-populating Turn 1 `{{types}}` | **v4.6 Upgrade** | `tests/integration_tests.rs::test_speculative_pre_injection` |
 | **Deterministic Simulation** | Fault-injection chaos testing for agent scripts prior to rollout | 64-bit `Xoshiro256StarStar` seeded PRNG harness (`aifx mcp simulate`) | **v4.5 Upgrade** | `src/data_plane/codemode/tests.rs` |
 | **Process Containment** | Cleanly terminate stdio child process trees across OSes | `crates/omni-process-guard` (Windows Job Objects, Linux `PR_SET_PDEATHSIG` + `killpg`) | **v6.0 New Crate** | `crates/omni-process-guard/src/lib.rs` |
+| **OAuth 2.1, EMA / ID-JAG & Built-in AS** | RFC 9728 path-scoped discovery, RFC 7523 `jwt-bearer`, RFC 9207 `iss`, opt-in `builtin-oauth-as` | `src/server/oauth_as.rs` + `ChaCha20-Poly1305` `omni_oauth_as_tokens` across WAL/SQLite/Postgres | **v7.0 Upgrade** | `tests/v7_0_0_major_upgrade_tests.rs` |
+| **Chunked Streaming Files & Wasm Write** | 256 KiB chunked outbound downloads + Wasm ABI v2 `file_write_chunk` / `file_commit` | `listener.rs` chunked streaming + expiring HMAC tokens + `FileTransferWireAdapter` | **v7.0 Upgrade** | `tests/v7_0_0_major_upgrade_tests.rs` |
+| **MCP Apps & Token Savings ROI** | Inline `ui://omni/*` MCP Apps + per-surface/group/skill/task Token ROI telemetry | `src/extension/mcp_apps.rs` + `src/telemetry/token_savings.rs` + Studio ROI UI | **v7.0 Upgrade** | `tests/v7_0_0_major_upgrade_tests.rs` |
 
 ---
 
@@ -361,15 +364,16 @@ All gateway, discovery, and Code Mode error states map to compiler-checked const
                         ▼                         ▼
                   Omni MCP Proxy              omni / aifx CLI
            (BM25 + 0-Turn {{types}})       (Native Rust Binary)
+           (MCP Apps ui://omni/*)      (Skills & MDM Plugin Pipeline)
                         │                         │
                         └──────────┬──────────────┘
                                    │
                                    ▼
              ┌──────────────────────────────────────────────────┐
-             │   AUTONOMOUS CODE MODE ENGINE (v4.0 – v6.8)      │
+             │   AUTONOMOUS CODE MODE ENGINE (v4.0 – v7.0)      │
              ├──────────────────────────────────────────────────┤
              │  • Polyglot AST Sandbox (~100 us, Outbound:null) │
-             │  • wasmi Fuel-Metered Wasm Sandbox (sandbox-wasm)│
+             │  • wasmi Wasm ABI v2 (file_read/write/commit)    │
              │  • Static SSA Pass (Stmt::ParallelWave Batching) │
              │  • ColumnarRecordBatch & PhysicalExpr Pushdown   │
              │  • Resumable Continuations (SuspendedExecFrame)  │
@@ -380,19 +384,20 @@ All gateway, discovery, and Code Mode error states map to compiler-checked const
                                      ▼
              ┌──────────────────────────────────────────────────┐
              │     RUST DATA PLANE (Async Tokio + rustls)       │
-             │   Dynamic Virtual Servers: /<service-name>/mcp   │
+             │   /omni/mcp | /groups/<slug>/mcp | /<srv>/mcp    │
              ├──────────────────────────────────────────────────┤
              │  • CoW Arc<BTreeMap> In-Memory Routing Table     │
-             │  • OIDC/JWKS (RS256/ES256/EdDSA) & HS256 Auth    │
-             │  • 16-Shard Token-Bucket Rate Limiter            │
-             │  • OpenTelemetry W3C Trace Injector & OTLP       │
-             │  • Canary Weighted Traffic Router (0-100%)       │
-             │  • Resilient Automatic Fallback Tool Execution   │
-             │  • Per-Service Circuit Breaker (Fast-Fail)       │
-             │  • TTL Semantic Response Cache (Idempotent)      │
-             │  • Response Projection Engine (Field Trimmer)    │
-             │  • DFA PII & API Key Redactor                    │
-             │  • Wire Translators (HTTP, gRPC, Thrift)         │
+             │  • Unified OAuth 2.1 Engine:                     │
+             │    - RFC 9728 Path-Scoped + Absolute WWW-Auth    │
+             │    - EMA/ID-JAG (RFC 7523) + RFC 8414 + RFC 9207 │
+             │    - Opt-in Built-in OAuth 2.1 AS (PKCE/CIMD)    │
+             │  • MCP Apps (io.modelcontextprotocol/apps)       │
+             │  • 256 KiB Chunked Streaming File Downloads      │
+             │  • TokenSavingsTracker ROI (/metrics + Studio)   │
+             │  • 16-Shard Rate Limiter + OTel W3C / OTLP       │
+             │  • Canary Router + Circuit Breaker + SemCache    │
+             │  • Response Projection + DFA PII/Key Redactor    │
+             │  • Wire Translators (HTTP, gRPC/Connect, Files)  │
              │  • SHA-256 Merkle Cryptographic Audit Logger     │
              └───────────────────────┬──────────────────────────┘
                                      │
@@ -402,22 +407,18 @@ All gateway, discovery, and Code Mode error states map to compiler-checked const
      (HTTP / gRPC / Mesh RPC)          (stdio Process Guard / HTTPS)
 
                                    ▲
-                                   │ (Syncs Config & SQLite WAL Snapshots)
+                                   │ (PgWirePool + LISTEN/NOTIFY / SQLite WAL)
                                    │
              ┌──────────────────────────────────────────────────┐
              │       RUST CONTROL PLANE (MCP Registry)          │
              ├──────────────────────────────────────────────────┤
-             │  • Durable SQLite WAL + CAS + Atomic Snapshots   │
+             │  • Postgres HA (PgWirePool) / SQLite WAL / WAL   │
+             │  • omni_skills (SEP-2640) & omni_mcp_tasks (GA)  │
+             │  • omni_oauth_as_tokens (ChaCha20-Poly1305)      │
+             │  • Multi-Cloud FileBlobBackend (s3/gcs/azure/pg) │
              │  • Virtual Tool Groups & Disabled-by-Default     │
              │  • Config Diff Review, Approval & Rollback       │
-             │  • MutationCompensationSpec Saga Registry        │
-             │  • AutoCrawler Universal IDL Engine              │
-             │    - Protobuf v2/v3 AST Parser                   │
-             │    - Thrift AST Parser                           │
-             │    - OpenAPI 3.1 & Swagger 2.0 Parser            │
-             │  • LLM Description Enrichment Generator          │
-             │  • Service Mesh Heartbeat Listener               │
-             │  • 3P OAuth Token Exchanger (Jira / Google)      │
+             │  • AutoCrawler (Protobuf / Thrift / OpenAPI 3.1) │
              └──────────────────────────────────────────────────┘
 ```
 
@@ -425,21 +426,52 @@ All gateway, discovery, and Code Mode error states map to compiler-checked const
 
 ## Available Endpoints & APIs
 
-### HTTP / REST Endpoints
-- **Interactive UI Dashboard & Fleet Studio**: `http://localhost:8080/`
-- **Liveness Probe**: `http://localhost:8080/healthz`
-- **Readiness Probe**: `http://localhost:8080/readyz`
-- **Prometheus Metrics**: `http://localhost:8080/metrics`
-- **Streamable HTTP MCP Proxy (Primary Transport)**: `http://localhost:8080/omni/mcp` (POST for JSON-RPC 2.0 / GET for capabilities)
-- **Direct Virtual Service Endpoints**: `http://localhost:8080/<service-name>/mcp`
-- **Live Telemetry SSE**: `http://localhost:8080/api/v1/events`
-- **OpenAPI 3.1 & OAuth Protected Resource Metadata**: `http://localhost:8080/openapi.json`, `/.well-known/oauth-protected-resource`
-- **Server-Sent Events (SSE, deprecated legacy transport)**: `http://localhost:8080/sse` (returns `410 Gone` by default; opt-in `--features legacy-sse`)
-- **Authenticated REST & Control Plane APIs** (Requires Bearer authorization with role-based access control):
-  - **`Agent` role**: `/api/execute`, `/api/stats`, `/api/servers`, `/api/codemode/eval`, `/api/codemode/types`, `/api/codemode/speculative_types`, `/api/codemode/simulate`
-  - **`Operator` role**: `/api/traces`, `/api/audit`, `/api/audit/verify`, `/api/diffs`, `/api/tools/propose_update`
-  - **`Approver` role**: `/api/codemode/suspended`, `/api/codemode/resume`, `/api/diffs/approve`
-  - **`Admin` role**: `/api/tools/toggle_status`, `/api/servers/toggle_status`, `/api/tools/rollback`, `/api/crawler/trigger`
+### HTTP / REST & OAuth 2.1 Endpoints
+- **Interactive UI Dashboard & Governance Studio**: `http://localhost:8080/`
+- **Kubernetes Health & Telemetry Probes**: `/healthz` (liveness), `/readyz` (readiness), `/metrics` (Prometheus including `omni_tokens_*_total` ROI counters)
+- **Streamable HTTP MCP Endpoints**:
+  - Primary Gateway: `/omni/mcp` (POST JSON-RPC 2.0 / GET capabilities)
+  - Tool-Group Isolated MCP: `/groups/<slug>/mcp` (POST / GET)
+  - Direct Virtual Service MCP: `/<service-name>/mcp` (POST / GET)
+- **OAuth 2.1, RFC 9728, RFC 8414 & EMA / ID-JAG**:
+  - `GET /.well-known/oauth-protected-resource` & `GET /.well-known/oauth-protected-resource/*` (path-scoped RFC 9728)
+  - `GET /.well-known/oauth-authorization-server` (RFC 8414)
+  - `GET /oauth/authorize` (PKCE S256 + CIMD + RFC 9207 `iss`, requires `--features builtin-oauth-as`)
+  - `POST /oauth/token` (RFC 7523 EMA/ID-JAG `jwt-bearer` always available; `authorization_code` + rotating `refresh_token` with `builtin-oauth-as`)
+  - `POST /oauth/register` (Dynamic Client Registration, requires `builtin-oauth-as` + `OMNI_OAUTH_AS_ALLOW_DCR=true`)
+- **OpenAPI `3.1.0` Schema & Live SSE**: `GET /openapi.json`, `GET /api/v1/events`
+- **Canonical `/api/v1/*` Control Plane, Skills, Tasks, Files, Wasm & Telemetry APIs**:
+  - **`Agent` role**: `/api/v1/servers`, `/api/v1/stats`, `/api/v1/codemode/eval`, `/api/v1/skills` (GET), `/api/v1/plugin/manifest` (GET), `/api/v1/files/upload/{upload_id}` (PUT/POST), `/api/v1/files/download/{file_id}` (GET 256 KiB chunked streaming)
+  - **`Operator` role**: `/api/v1/telemetry/token-savings`, `/api/v1/tasks` (GET), `/api/v1/traces`, `/api/v1/audit`, `/api/v1/audit/verify`, `/api/v1/oauth/authorize/{server}`, `/api/v1/oauth/callback`
+  - **`Approver` role**: `/api/v1/codemode/suspended`, `/api/v1/codemode/resume`, `/api/v1/diffs/approve`
+  - **`Admin` role**: `/api/v1/skills` (POST/DELETE), `/api/v1/wasm-tools` (GET/POST), `/api/v1/tools/toggle_status`, `/api/v1/servers/toggle_status`, `/api/v1/tools/rollback`, `/api/v1/crawler/trigger`
+
+---
+
+## Remote HTTPS, Multi-Cloud Kubernetes & Any-IdP OAuth
+
+OmniMCP `v7.0.0` ships a **100% cloud-agnostic Kubernetes Helm chart** (`deploy/helm/omni-mcp/`) with ready-to-use values presets for **AWS EKS**, **GCP GKE**, **Azure AKS**, and **Self-Hosted Kubernetes** (k3s / OpenShift / bare-metal), supporting all 6 `FileBlobBackend` drivers (`s3`, `gcs`, `azure`, `postgres`, `http`, `local`) with Secret-backed credentials:
+
+```bash
+# AWS EKS (S3 / R2 / MinIO blob backend)
+helm upgrade --install omni-mcp ./deploy/helm/omni-mcp -f ./deploy/helm/omni-mcp/values-aws-eks.yaml
+
+# GCP GKE (Google Cloud Storage blob backend)
+helm upgrade --install omni-mcp ./deploy/helm/omni-mcp -f ./deploy/helm/omni-mcp/values-gcp-gke.yaml
+
+# Azure AKS (Azure Blob Storage backend)
+helm upgrade --install omni-mcp ./deploy/helm/omni-mcp -f ./deploy/helm/omni-mcp/values-azure-aks.yaml
+
+# Self-Hosted K8s (PostgreSQL BYTEA zero-object-store HA)
+helm upgrade --install omni-mcp ./deploy/helm/omni-mcp -f ./deploy/helm/omni-mcp/values-self-hosted.yaml
+```
+
+### Any-IdP OAuth 2.1 Overlays (`deploy/k8s/overlays/`)
+Pair the Helm chart with any cloud-agnostic IdP overlay in `deploy/k8s/overlays/`:
+- **`keycloak/`**: Keycloak with `--features=cimd,resource-indicators` and RFC 9728 `OMNI_OAUTH_AUTHORIZATION_SERVERS`.
+- **`workos-authkit/`**: WorkOS AuthKit OIDC/JWKS + RFC 9728 discovery.
+- **`okta-auth0/`**: Okta / Auth0 / Microsoft Entra ID OIDC/JWKS + RFC 7523 EMA/ID-JAG (`OMNI_EMA_TRUSTED_ISSUERS`).
+- **`builtin-oauth-as/`**: Zero-IdP turnkey overlay enabling `--features builtin-oauth-as` (`ChaCha20-Poly1305` encrypted `omni_oauth_as_tokens`).
 
 ### Omni MCP Tools (11 Core Capabilities)
 
@@ -573,4 +605,4 @@ See [`examples/mcp-configs/python_harness_agent.py`](examples/mcp-configs/python
 
 ## License
 
-Licensed under the Apache License, Version 2.0 ([LICENSE](LICENSE)). See [CHANGELOG.md](CHANGELOG.md) and [docs/RELEASE_v6.8.5.md](docs/RELEASE_v6.8.5.md) for release notes.
+Licensed under the Apache License, Version 2.0 ([LICENSE](LICENSE)). See [CHANGELOG.md](CHANGELOG.md) and [docs/RELEASE_v7.0.0.md](docs/RELEASE_v7.0.0.md) for release notes.

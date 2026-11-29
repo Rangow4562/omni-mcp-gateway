@@ -1,4 +1,4 @@
-# OmniMCP CLI Cheatsheet (`v6.8.5`)
+# OmniMCP CLI Cheatsheet (`v7.0.0`)
 
 ## Pure-Offline Commands (Zero `~/.omni/data` or Postgres Side Effects)
 
@@ -29,5 +29,5 @@ These commands execute hermetically without initializing gateway storage:
 - `omni skills bootstrap [--group <slug>]`
 - `omni import <path/to/mcp.json>`
 - `omni wasm register <server> <tool> <path.wasm> [--description <text>]`
-- `omni migrate [--to-v6 | --to-v6.5 | --to-v6.8 | --to-v6.8.5 --target sqlite|postgres --database-url <dsn>]`
+- `omni migrate [--to-v6 | --to-v6.5 | --to-v6.8 | --to-v7.0.0 --target sqlite|postgres]` (reads `OMNI_DATABASE_URL` from environment)
 - `omni bench [--iterations <N>]` / `omni bench-codemode [--iterations <N>]`

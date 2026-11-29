@@ -1,6 +1,18 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import { TraceSpanItem, AuditRecordItem, AuditVerifyResult, OtlpStatusResponse } from '../types';
-import { fetchTraces, fetchAuditLog, verifyAuditChain, fetchOtlpStatus } from '../api';
+import {
+  TraceSpanItem,
+  AuditRecordItem,
+  AuditVerifyResult,
+  OtlpStatusResponse,
+  TokenSavingsResponse,
+} from '../types';
+import {
+  fetchTraces,
+  fetchAuditLog,
+  verifyAuditChain,
+  fetchOtlpStatus,
+  fetchTokenSavings,
+} from '../api';
 
 interface ObservabilityStudioProps {
   isOpen: boolean;
@@ -8,12 +20,13 @@ interface ObservabilityStudioProps {
 }
 
 export const ObservabilityStudio: React.FC<ObservabilityStudioProps> = ({ isOpen, onClose }) => {
-  const [activeTab, setActiveTab] = useState<'traces' | 'audit'>('traces');
+  const [activeTab, setActiveTab] = useState<'traces' | 'audit' | 'roi'>('traces');
   const [spans, setSpans] = useState<TraceSpanItem[]>([]);
   const [auditRecords, setAuditRecords] = useState<AuditRecordItem[]>([]);
   const [headHash, setHeadHash] = useState<string>('');
   const [verifyResult, setVerifyResult] = useState<AuditVerifyResult | null>(null);
   const [otlpStatus, setOtlpStatus] = useState<OtlpStatusResponse | null>(null);
+  const [tokenSavings, setTokenSavings] = useState<TokenSavingsResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [verifying, setVerifying] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -22,15 +35,17 @@ export const ObservabilityStudio: React.FC<ObservabilityStudioProps> = ({ isOpen
     setLoading(true);
     setError(null);
     try {
-      const [traceList, auditData, otlp] = await Promise.all([
+      const [traceList, auditData, otlp, roi] = await Promise.all([
         fetchTraces(),
         fetchAuditLog(),
         fetchOtlpStatus().catch(() => null),
+        fetchTokenSavings().catch(() => null),
       ]);
       setSpans(traceList);
       setAuditRecords(auditData.records || []);
       if (auditData.head_hash) setHeadHash(auditData.head_hash);
       setOtlpStatus(otlp);
+      setTokenSavings(roi);
     } catch (e: any) {
       setError(e?.message || 'Failed to load observability telemetry (Operator/Admin role required)');
     } finally {
@@ -184,6 +199,22 @@ export const ObservabilityStudio: React.FC<ObservabilityStudioProps> = ({ isOpen
             >
               🔐 Merkle Audit Explorer ({auditRecords.length})
             </button>
+            <button
+              data-testid="tab-token-roi"
+              onClick={() => setActiveTab('roi')}
+              style={{
+                background: activeTab === 'roi' ? '#276ef1' : '#1b1d2b',
+                color: '#fff',
+                border: '1px solid #2e324a',
+                padding: '6px 14px',
+                borderRadius: '6px',
+                fontSize: '12px',
+                fontWeight: 600,
+                cursor: 'pointer',
+              }}
+            >
+              ⚡ Context &amp; Token ROI
+            </button>
           </div>
 
           {otlpStatus && (
@@ -320,7 +351,7 @@ export const ObservabilityStudio: React.FC<ObservabilityStudioProps> = ({ isOpen
                   })}
               </div>
             )
-          ) : (
+          ) : activeTab === 'audit' ? (
             <div>
               <div
                 style={{
@@ -417,6 +448,70 @@ export const ObservabilityStudio: React.FC<ObservabilityStudioProps> = ({ isOpen
                   </tbody>
                 </table>
               )}
+            </div>
+          ) : (
+            <div data-testid="token-roi-panel" style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: '12px' }}>
+                <div style={{ background: '#181a27', border: '1px solid #26293d', borderRadius: '8px', padding: '12px' }}>
+                  <div style={{ fontSize: '11px', color: '#8b8fa8' }}>Context &amp; Token Savings</div>
+                  <div style={{ fontSize: '20px', fontWeight: 700, color: '#00e575', marginTop: '4px' }}>
+                    {(tokenSavings?.savings_percent ?? 0).toFixed(1)}%
+                  </div>
+                </div>
+                <div style={{ background: '#181a27', border: '1px solid #26293d', borderRadius: '8px', padding: '12px' }}>
+                  <div style={{ fontSize: '11px', color: '#8b8fa8' }}>Saved Tokens</div>
+                  <div style={{ fontSize: '20px', fontWeight: 700, color: '#79c0ff', marginTop: '4px' }}>
+                    {(tokenSavings?.saved_tokens ?? 0).toLocaleString()}
+                  </div>
+                </div>
+                <div style={{ background: '#181a27', border: '1px solid #26293d', borderRadius: '8px', padding: '12px' }}>
+                  <div style={{ fontSize: '11px', color: '#8b8fa8' }}>Raw → Emitted Tokens</div>
+                  <div style={{ fontSize: '15px', fontWeight: 600, color: '#fff', marginTop: '6px' }}>
+                    {(tokenSavings?.raw_tokens ?? 0).toLocaleString()} → {(tokenSavings?.emitted_tokens ?? 0).toLocaleString()}
+                  </div>
+                </div>
+                <div style={{ background: '#181a27', border: '1px solid #26293d', borderRadius: '8px', padding: '12px' }}>
+                  <div style={{ fontSize: '11px', color: '#8b8fa8' }}>Measured Operations</div>
+                  <div style={{ fontSize: '20px', fontWeight: 700, color: '#d2a8ff', marginTop: '4px' }}>
+                    {(tokenSavings?.calls ?? 0).toLocaleString()}
+                  </div>
+                </div>
+              </div>
+
+              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: '12px' }}>
+                <thead>
+                  <tr style={{ textAlign: 'left', color: '#8b8fa8', borderBottom: '1px solid #232535' }}>
+                    <th style={{ padding: '8px' }}>Dimension / Surface</th>
+                    <th style={{ padding: '8px' }}>Calls</th>
+                    <th style={{ padding: '8px' }}>Raw Tokens</th>
+                    <th style={{ padding: '8px' }}>Emitted Tokens</th>
+                    <th style={{ padding: '8px' }}>Saved Tokens</th>
+                    <th style={{ padding: '8px' }}>Savings %</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {Object.entries(tokenSavings?.by_surface ?? {}).length === 0 ? (
+                    <tr>
+                      <td colSpan={6} style={{ padding: '18px', textAlign: 'center', color: '#8b8fa8' }}>
+                        Invoke BM25 typegen, _projection, or Code Mode to populate live Context &amp; Token ROI metrics.
+                      </td>
+                    </tr>
+                  ) : (
+                    Object.entries(tokenSavings?.by_surface ?? {}).map(([surface, bucket]) => (
+                      <tr key={surface} style={{ borderBottom: '1px solid #1b1d2b' }}>
+                        <td style={{ padding: '8px', color: '#fff', fontWeight: 600 }}>{surface}</td>
+                        <td style={{ padding: '8px', color: '#9ea3bd' }}>{bucket.calls}</td>
+                        <td style={{ padding: '8px', color: '#9ea3bd' }}>{bucket.raw_tokens.toLocaleString()}</td>
+                        <td style={{ padding: '8px', color: '#79c0ff' }}>{bucket.emitted_tokens.toLocaleString()}</td>
+                        <td style={{ padding: '8px', color: '#00e575', fontWeight: 600 }}>
+                          {bucket.saved_tokens.toLocaleString()}
+                        </td>
+                        <td style={{ padding: '8px', color: '#00e575' }}>{bucket.savings_percent.toFixed(1)}%</td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
             </div>
           )}
         </div>

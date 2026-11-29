@@ -1,0 +1,95 @@
+replicaCount: 2
+
+image:
+  repository: ghcr.io/rangow4562/omni-mcp
+  tag: "7.0.0"
+  pullPolicy: IfNotPresent
+
+service:
+  type: ClusterIP
+  port: 8080
+
+gateway:
+  env: production
+  host: "0.0.0.0"
+  port: 8080
+  publicBaseUrl: "https://mcp.example.com"
+  requireMcpAuth: true
+  strict2026Deprecations: false
+  enableSkillsExtension: true
+  enableTasksExtension: true
+  enableAppsExtension: true
+  enableFileUploadsExtension: true
+  oauthAuthorizationServers: ""
+  emaTrustedIssuers: ""
+  oauthAsAllowDcr: false
+  fileDownloadAllowedOrigins: ""
+  otlpEndpoint: ""
+
+storage:
+  backend: postgres
+  pgPoolSize: 8
+  existingSecret: ""
+  databaseUrlKey: OMNI_DATABASE_URL
+
+auth:
+  existingSecret: ""
+  authSecretKey: OMNI_AUTH_SECRET
+  jwtSecretKey: OMNI_JWT_SECRET
+  oidcJwksUri: ""
+  oidcIssuer: ""
+  oidcAudience: ""
+
+# Multi-cloud file blob backend: s3 | gcs | azure | postgres | http | local
+fileStorage:
+  backend: postgres
+  existingSecret: ""
+  s3:
+    endpoint: ""
+    bucket: ""
+    region: "us-east-1"
+    accessKeyIdKey: OMNI_S3_ACCESS_KEY_ID
+    secretAccessKeyKey: OMNI_S3_SECRET_ACCESS_KEY
+  gcs:
+    bucket: ""
+    tokenKey: OMNI_GCS_TOKEN
+  azure:
+    account: ""
+    container: ""
+    sharedKeyKey: OMNI_AZURE_SHARED_KEY
+    sasTokenKey: OMNI_AZURE_SAS_TOKEN
+  http:
+    baseUrl: ""
+    authKey: OMNI_HTTP_BLOB_AUTH
+
+ingress:
+  enabled: true
+  className: nginx
+  host: mcp.example.com
+  tlsSecretName: omni-mcp-tls
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-body-size: "64m"
+
+autoscaling:
+  enabled: true
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 70
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+metrics:
+  prometheusScrape: true
+
+resources:
+  requests:
+    cpu: 250m
+    memory: 256Mi
+  limits:
+    cpu: 1000m
+    memory: 1Gi

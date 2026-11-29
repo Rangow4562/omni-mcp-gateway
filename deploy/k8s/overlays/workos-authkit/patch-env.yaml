@@ -1,0 +1,20 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: omni-mcp
+spec:
+  template:
+    spec:
+      containers:
+        - name: omni-mcp
+          env:
+            - name: OMNI_REQUIRE_MCP_AUTH
+              value: "true"
+            - name: OMNI_OAUTH_AUTHORIZATION_SERVERS
+              value: "https://auth.example.com"
+            - name: OMNI_OIDC_ISSUER
+              value: "https://auth.example.com"
+            - name: OMNI_OIDC_JWKS_URI
+              value: "https://api.workos.com/sso/jwks/client_replace_me"
+            - name: OMNI_OIDC_AUDIENCE
+              value: "https://mcp.example.com"

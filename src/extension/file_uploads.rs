@@ -4,11 +4,115 @@
 //! here so any SEP-2356 draft wire adjustments before GA require zero changes to core gateway code.
 
 use crate::json::JsonValue;
-use crate::models::generate_ulid;
+use crate::models::{generate_ulid, FileBlobRecord};
 use crate::storage::FileBlobStore;
 
 /// Maximum inline base64-decoded file size (256 KiB) allowed directly inside JSON-RPC arguments.
 pub const INLINE_FILE_MAX_BYTES: usize = 256 * 1024;
+
+/// Streaming download chunk size (256 KiB) to avoid full-blob RAM spikes.
+pub const DOWNLOAD_STREAM_CHUNK_BYTES: usize = 256 * 1024;
+
+/// Modular wire adapter isolating SEP-2356 / SEP-2631 file transfer envelope formatting
+/// so future upgrades to `files/authorizeUpload` & `files/authorizeDownload` require
+/// zero changes to core gateway routing or Wasm execution.
+pub trait FileTransferWireAdapter: Send + Sync {
+    fn format_upload_authorization(
+        &self,
+        public_base_url: &str,
+        field_name: &str,
+        max_file_bytes: usize,
+    ) -> JsonValue;
+
+    fn format_outbound_file_result(
+        &self,
+        public_base_url: &str,
+        meta: &FileBlobRecord,
+        signed_token: &str,
+    ) -> JsonValue;
+}
+
+/// Default OmniMCP v7.0.0 wire adapter emitting `_meta["io.modelcontextprotocol/files"]`
+/// together with a standard MCP `resource_link` content item fallback.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DefaultFileTransferWireAdapter;
+
+impl FileTransferWireAdapter for DefaultFileTransferWireAdapter {
+    fn format_upload_authorization(
+        &self,
+        public_base_url: &str,
+        field_name: &str,
+        max_file_bytes: usize,
+    ) -> JsonValue {
+        build_upload_required_mrtr(public_base_url, field_name, max_file_bytes)
+    }
+
+    fn format_outbound_file_result(
+        &self,
+        public_base_url: &str,
+        meta: &FileBlobRecord,
+        signed_token: &str,
+    ) -> JsonValue {
+        build_outbound_file_result(public_base_url, meta, signed_token)
+    }
+}
+
+/// Sanitizes an arbitrary filename for safe inclusion in a `Content-Disposition: attachment` header.
+pub fn sanitize_content_disposition_filename(raw: &str) -> String {
+    let base = raw
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("artifact.bin")
+        .trim();
+    let cleaned: String = base
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ' '))
+        .take(128)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "artifact.bin".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Builds a standards-compliant outbound file download result attaching both
+/// `_meta["io.modelcontextprotocol/files"]` and a `resource_link` content item.
+pub fn build_outbound_file_result(
+    public_base_url: &str,
+    meta: &FileBlobRecord,
+    signed_token: &str,
+) -> JsonValue {
+    let download_url = format!(
+        "{}/api/v1/files/download/{}?token={}",
+        public_base_url.trim_end_matches('/'),
+        meta.file_id,
+        signed_token
+    );
+    json!({
+        "content": [
+            {
+                "type": "resource_link",
+                "uri": download_url.clone(),
+                "name": meta.filename.clone(),
+                "mimeType": meta.mime_type.clone(),
+                "description": format!("Download artifact {} ({} bytes)", meta.filename, meta.size_bytes)
+            }
+        ],
+        "_meta": {
+            "io.modelcontextprotocol/files": {
+                "fileId": meta.file_id.clone(),
+                "filename": meta.filename.clone(),
+                "mimeType": meta.mime_type.clone(),
+                "sizeBytes": meta.size_bytes as i64,
+                "sha256": meta.sha256.clone(),
+                "downloadUrl": download_url,
+                "expiresAt": meta.expires_at
+            }
+        }
+    })
+}
 
 /// Inspects a tool's `input_schema` and returns all property names annotated with `"x-mcp-file": true`
 /// (or `"x-mcp-file": { ... }`).

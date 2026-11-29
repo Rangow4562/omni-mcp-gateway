@@ -158,6 +158,7 @@ impl UpstreamCallbackHub {
 
     /// Evaluates policy and handles an upstream server-initiated JSON-RPC request
     /// (`sampling/createMessage`, `elicitation/create`, `roots/list`).
+    #[allow(clippy::too_many_arguments)]
     pub fn handle_reverse_request(
         &self,
         server_name: &str,
@@ -166,7 +167,33 @@ impl UpstreamCallbackHub {
         params: JsonValue,
         default_policy: SamplingElicitationPolicy,
         timeout_ms: u64,
+        protocol_version: Option<&str>,
     ) -> JsonValue {
+        let is_deprecated_2026 = method == "sampling/createMessage"
+            && protocol_version
+                .map(|v| v >= crate::models::LATEST_MCP_PROTOCOL_VERSION)
+                .unwrap_or(false);
+        if is_deprecated_2026 {
+            let cfg = crate::config::get_config();
+            crate::logging::log_info(&format!(
+                "[WARN][deprecation:2026-07-28] upstream '{}' invoked deprecated method 'sampling/createMessage'",
+                server_name
+            ));
+            if cfg.strict_2026_deprecations {
+                return json!({
+                    "jsonrpc": "2.0",
+                    "id": upstream_req_id,
+                    "error": {
+                        "code": crate::models::METHOD_NOT_FOUND,
+                        "message": format!(
+                            "Method '{}' is deprecated in MCP 2026-07-28 and disabled by OMNI_STRICT_2026_DEPRECATIONS=true",
+                            method
+                        )
+                    }
+                });
+            }
+        }
+
         let policy = self
             .policy_resolver
             .read()
@@ -194,7 +221,7 @@ impl UpstreamCallbackHub {
             }
         }
 
-        match policy {
+        let mut resp = match policy {
             SamplingElicitationPolicy::Deny => json!({
                 "jsonrpc": "2.0",
                 "id": upstream_req_id,
@@ -286,7 +313,29 @@ impl UpstreamCallbackHub {
                     }
                 }
             }
+        };
+        if is_deprecated_2026 {
+            if let Some(res_obj) = resp.get_mut("result") {
+                if res_obj.is_object() {
+                    if let Some(meta) = res_obj.get_mut("_meta") {
+                        meta.insert(
+                            "deprecationWarning",
+                            JsonValue::from(
+                                "sampling/createMessage is deprecated in MCP 2026-07-28; migrate to elicitation/create or server-side orchestration",
+                            ),
+                        );
+                    } else {
+                        res_obj.insert(
+                            "_meta",
+                            json!({
+                                "deprecationWarning": "sampling/createMessage is deprecated in MCP 2026-07-28; migrate to elicitation/create or server-side orchestration"
+                            }),
+                        );
+                    }
+                }
+            }
         }
+        resp
     }
 }
 

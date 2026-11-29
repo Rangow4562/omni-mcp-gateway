@@ -1,0 +1,20 @@
+# GCP GKE preset — Google Cloud Storage blob backend
+gateway:
+  publicBaseUrl: "https://mcp.gcp.example.com"
+  enableFileUploadsExtension: true
+
+fileStorage:
+  backend: gcs
+  existingSecret: omni-mcp-gcs-creds
+  gcs:
+    bucket: "omni-mcp-artifacts-prod"
+
+ingress:
+  enabled: true
+  className: gce
+  host: mcp.gcp.example.com
+  tlsSecretName: omni-mcp-gke-tls
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"

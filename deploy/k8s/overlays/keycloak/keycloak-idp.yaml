@@ -1,0 +1,24 @@
+# Cloud-agnostic Keycloak Deployment enabling MCP CIMD & RFC 8707 Resource Indicators
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: keycloak
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: keycloak
+  template:
+    metadata:
+      labels:
+        app: keycloak
+    spec:
+      containers:
+        - name: keycloak
+          image: quay.io/keycloak/keycloak:26.1
+          args:
+            - start
+            - --features=cimd,resource-indicators
+            - --proxy-headers=xforwarded
+          ports:
+            - containerPort: 8080

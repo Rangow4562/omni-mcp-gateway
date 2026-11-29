@@ -1,0 +1,179 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-omni-mcp
+  labels:
+    app.kubernetes.io/name: omni-mcp
+    app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: omni-mcp
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: omni-mcp
+        app.kubernetes.io/instance: {{ .Release.Name }}
+      {{- if .Values.metrics.prometheusScrape }}
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/path: "/metrics"
+        prometheus.io/port: "{{ .Values.gateway.port }}"
+      {{- end }}
+    spec:
+      containers:
+        - name: omni-mcp
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.gateway.port }}
+              protocol: TCP
+          env:
+            - name: OMNI_ENV
+              value: {{ .Values.gateway.env | quote }}
+            - name: OMNI_HOST
+              value: {{ .Values.gateway.host | quote }}
+            - name: OMNI_PORT
+              value: {{ .Values.gateway.port | quote }}
+            - name: OMNI_PUBLIC_BASE_URL
+              value: {{ .Values.gateway.publicBaseUrl | quote }}
+            - name: OMNI_REQUIRE_MCP_AUTH
+              value: {{ .Values.gateway.requireMcpAuth | quote }}
+            - name: OMNI_STRICT_2026_DEPRECATIONS
+              value: {{ .Values.gateway.strict2026Deprecations | quote }}
+            - name: OMNI_ENABLE_SKILLS_EXTENSION
+              value: {{ .Values.gateway.enableSkillsExtension | quote }}
+            - name: OMNI_ENABLE_TASKS_EXTENSION
+              value: {{ .Values.gateway.enableTasksExtension | quote }}
+            - name: OMNI_ENABLE_APPS_EXTENSION
+              value: {{ .Values.gateway.enableAppsExtension | quote }}
+            - name: OMNI_ENABLE_FILE_UPLOADS_EXTENSION
+              value: {{ .Values.gateway.enableFileUploadsExtension | quote }}
+            - name: OMNI_STORAGE_BACKEND
+              value: {{ .Values.storage.backend | quote }}
+            - name: OMNI_PG_POOL_SIZE
+              value: {{ .Values.storage.pgPoolSize | quote }}
+            - name: OMNI_FILE_STORAGE_BACKEND
+              value: {{ .Values.fileStorage.backend | quote }}
+            {{- if .Values.gateway.oauthAuthorizationServers }}
+            - name: OMNI_OAUTH_AUTHORIZATION_SERVERS
+              value: {{ .Values.gateway.oauthAuthorizationServers | quote }}
+            {{- end }}
+            {{- if .Values.gateway.emaTrustedIssuers }}
+            - name: OMNI_EMA_TRUSTED_ISSUERS
+              value: {{ .Values.gateway.emaTrustedIssuers | quote }}
+            {{- end }}
+            {{- if .Values.gateway.oauthAsAllowDcr }}
+            - name: OMNI_OAUTH_AS_ALLOW_DCR
+              value: "true"
+            {{- end }}
+            {{- if .Values.gateway.fileDownloadAllowedOrigins }}
+            - name: OMNI_FILE_DOWNLOAD_ALLOWED_ORIGINS
+              value: {{ .Values.gateway.fileDownloadAllowedOrigins | quote }}
+            {{- end }}
+            {{- if .Values.gateway.otlpEndpoint }}
+            - name: OMNI_OTLP_ENDPOINT
+              value: {{ .Values.gateway.otlpEndpoint | quote }}
+            {{- end }}
+            {{- if .Values.auth.oidcJwksUri }}
+            - name: OMNI_OIDC_JWKS_URI
+              value: {{ .Values.auth.oidcJwksUri | quote }}
+            {{- end }}
+            {{- if .Values.auth.oidcIssuer }}
+            - name: OMNI_OIDC_ISSUER
+              value: {{ .Values.auth.oidcIssuer | quote }}
+            {{- end }}
+            {{- if .Values.auth.oidcAudience }}
+            - name: OMNI_OIDC_AUDIENCE
+              value: {{ .Values.auth.oidcAudience | quote }}
+            {{- end }}
+            {{- if eq .Values.fileStorage.backend "s3" }}
+            - name: OMNI_S3_ENDPOINT
+              value: {{ .Values.fileStorage.s3.endpoint | quote }}
+            - name: OMNI_S3_BUCKET
+              value: {{ .Values.fileStorage.s3.bucket | quote }}
+            - name: OMNI_S3_REGION
+              value: {{ .Values.fileStorage.s3.region | quote }}
+            - name: OMNI_S3_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: {{ default (printf "%s-omni-mcp-secrets" .Release.Name) .Values.fileStorage.existingSecret }}
+                  key: {{ .Values.fileStorage.s3.accessKeyIdKey }}
+                  optional: true
+            - name: OMNI_S3_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ default (printf "%s-omni-mcp-secrets" .Release.Name) .Values.fileStorage.existingSecret }}
+                  key: {{ .Values.fileStorage.s3.secretAccessKeyKey }}
+                  optional: true
+            {{- else if eq .Values.fileStorage.backend "gcs" }}
+            - name: OMNI_GCS_BUCKET
+              value: {{ .Values.fileStorage.gcs.bucket | quote }}
+            - name: OMNI_GCS_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ default (printf "%s-omni-mcp-secrets" .Release.Name) .Values.fileStorage.existingSecret }}
+                  key: {{ .Values.fileStorage.gcs.tokenKey }}
+                  optional: true
+            {{- else if eq .Values.fileStorage.backend "azure" }}
+            - name: OMNI_AZURE_STORAGE_ACCOUNT
+              value: {{ .Values.fileStorage.azure.account | quote }}
+            - name: OMNI_AZURE_CONTAINER
+              value: {{ .Values.fileStorage.azure.container | quote }}
+            - name: OMNI_AZURE_SHARED_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ default (printf "%s-omni-mcp-secrets" .Release.Name) .Values.fileStorage.existingSecret }}
+                  key: {{ .Values.fileStorage.azure.sharedKeyKey }}
+                  optional: true
+            - name: OMNI_AZURE_SAS_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ default (printf "%s-omni-mcp-secrets" .Release.Name) .Values.fileStorage.existingSecret }}
+                  key: {{ .Values.fileStorage.azure.sasTokenKey }}
+                  optional: true
+            {{- else if eq .Values.fileStorage.backend "http" }}
+            - name: OMNI_HTTP_BLOB_BASE_URL
+              value: {{ .Values.fileStorage.http.baseUrl | quote }}
+            - name: OMNI_HTTP_BLOB_AUTH
+              valueFrom:
+                secretKeyRef:
+                  name: {{ default (printf "%s-omni-mcp-secrets" .Release.Name) .Values.fileStorage.existingSecret }}
+                  key: {{ .Values.fileStorage.http.authKey }}
+                  optional: true
+            {{- end }}
+            - name: OMNI_AUTH_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ default (printf "%s-omni-mcp-secrets" .Release.Name) .Values.auth.existingSecret }}
+                  key: {{ .Values.auth.authSecretKey }}
+                  optional: true
+            - name: OMNI_JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ default (printf "%s-omni-mcp-secrets" .Release.Name) .Values.auth.existingSecret }}
+                  key: {{ .Values.auth.jwtSecretKey }}
+                  optional: true
+            - name: OMNI_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ default (printf "%s-omni-mcp-secrets" .Release.Name) .Values.storage.existingSecret }}
+                  key: {{ .Values.storage.databaseUrlKey }}
+                  optional: true
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}

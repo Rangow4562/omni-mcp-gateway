@@ -3,9 +3,11 @@ name: omni-codemode
 description: Write deterministic, sandboxed OmniMCP Code Mode scripts using codemode.<service>.<tool>(...), 0-turn BM25 TypeScript declarations, Promise.all parallel waves, HITL approval/resume, DST chaos simulation, and LIFO Saga rollbacks.
 ---
 
-# OmniMCP Code Mode Skill (`v6.8.5`)
+# OmniMCP Code Mode Skill (`v7.0.0`)
 
-Use Code Mode whenever an agent task requires **2+ tool calls**, data filtering/joining, conditional branching, or transactional rollbacks. Code Mode executes inside OmniMCP's pure-Rust, sub-millisecond, zero-egress (`globalOutbound: null`) sandbox.
+Use Code Mode whenever an agent task requires **2+ tool calls**, data filtering/joining, conditional branching, or transactional rollbacks. Code Mode executes inside OmniMCP's pure-Rust, sub-millisecond, zero-egress (`globalOutbound: null`) sandbox with strict instruction-fuel and linear-memory caps.
+
+> **Sandbox Security Guarantee**: `globalOutbound: null` blocks all raw network sockets, filesystem access, and environment reads inside the Code Mode VM and Wasm ABI v2 runtime. Outbound binary artifacts must use fuel-metered `omni::file_write_chunk` + `omni::file_commit`.
 
 ## 1. Golden Rules
 

@@ -31,3 +31,5 @@ jobs:
       run: cargo test --verbose
     - name: Run tests (transport-http)
       run: cargo test --verbose --features transport-http
+    - name: Run tests (all features)
+      run: cargo test --workspace --all-features --verbose

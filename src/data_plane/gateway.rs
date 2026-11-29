@@ -417,6 +417,7 @@ impl MCPProxyGateway {
         let capabilities = crate::models::build_server_capabilities(
             &cfg,
             crate::models::CapabilityScope::VirtualService(server.name.clone()),
+            negotiated,
         );
         RPCResponse::ok(
             request.id.clone(),
@@ -1096,6 +1097,7 @@ impl MCPProxyGateway {
                 token_url: format!("{}/oauth/token", upstream_url.trim_end_matches('/')),
                 client_id: "omni-mcp-gateway".to_string(),
                 redirect_uri,
+                expected_issuer: None,
                 created_at: now_ts,
                 expires_at: now_ts + 600.0,
             });

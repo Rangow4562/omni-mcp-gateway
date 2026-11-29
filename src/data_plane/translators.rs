@@ -293,6 +293,8 @@ impl ProtocolTranslator {
                 );
 
                 let mut attached_files = Vec::new();
+                let mut file_committer: Option<crate::data_plane::codemode::WasmFileCommitter> =
+                    None;
                 if let Some(ref fs) = self.file_store {
                     let file_ids = Self::collect_file_ids(arguments);
                     for fid in file_ids {
@@ -307,13 +309,21 @@ impl ProtocolTranslator {
                             });
                         }
                     }
+                    let fs_commit = fs.clone();
+                    let commit_actor = caller_actor.clone();
+                    file_committer = Some(Arc::new(
+                        move |filename: &str, mime_type: &str, data: &[u8]| {
+                            fs_commit.put_file(None, filename, mime_type, &commit_actor, data)
+                        },
+                    ));
                 }
                 let cancel_flag = current_cancel_flag();
-                let out = executor.execute_wasm_abi_v2(
+                let out = executor.execute_wasm_abi_v2_with_artifacts(
                     &wasm_bytes,
                     arguments,
                     Some(cb),
                     attached_files,
+                    file_committer,
                     cancel_flag,
                 );
                 if let Some(err) = out.error {

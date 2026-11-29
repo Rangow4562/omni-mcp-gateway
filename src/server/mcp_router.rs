@@ -35,11 +35,20 @@ impl ProductionGatewayContext {
         let path = normalized_path.as_str();
 
         if let Some(origin) = get_header(headers, "origin") {
-            if !is_origin_allowed(
-                origin,
-                &self.config.cors_allowed_origins,
-                get_header(headers, "host"),
-            ) {
+            let download_origin_ok = path.starts_with("/api/files/download/")
+                && !self.config.file_download_allowed_origins.is_empty()
+                && self.config.file_download_allowed_origins.iter().any(|o| {
+                    o == "*"
+                        || o.trim_end_matches('/')
+                            .eq_ignore_ascii_case(origin.trim().trim_end_matches('/'))
+                });
+            if !download_origin_ok
+                && !is_origin_allowed(
+                    origin,
+                    &self.config.cors_allowed_origins,
+                    get_header(headers, "host"),
+                )
+            {
                 return (
                     403,
                     "application/json".to_string(),
@@ -106,6 +115,7 @@ impl ProductionGatewayContext {
                 | "/api/audit"
                 | "/api/audit/verify"
                 | "/api/telemetry/otlp/status"
+                | "/api/telemetry/token-savings"
                 | "/api/tools/propose_update" => AuthRole::Operator,
                 "/api/stats"
                 | "/api/v1/stats"
@@ -184,6 +194,23 @@ impl ProductionGatewayContext {
                     )
                 }),
             );
+        }
+
+        if path == "/oauth/token" {
+            return self.handle_oauth_token(body_bytes);
+        }
+        if path == "/oauth/register" {
+            #[cfg(feature = "builtin-oauth-as")]
+            {
+                return self.handle_oauth_as_register(body_bytes);
+            }
+            #[cfg(not(feature = "builtin-oauth-as"))]
+            {
+                return self.json_response(
+                    501,
+                    json!({"error": "Built-in OAuth 2.1 Authorization Server DCR is not compiled; rebuild with --features builtin-oauth-as"}),
+                );
+            }
         }
 
         let auth_hdr = headers
@@ -764,6 +791,7 @@ impl ProductionGatewayContext {
             let capabilities = crate::models::build_server_capabilities(
                 &self.config,
                 crate::models::CapabilityScope::ToolGroup(group.slug.clone()),
+                negotiated,
             );
             return Some(json!({
                 "jsonrpc": "2.0",

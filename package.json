@@ -1,7 +1,7 @@
 {
   "name": "@rangow2260/omni-mcp",
-  "version": "6.8.5",
-  "description": "High-performance enterprise Model Context Protocol (MCP) & Omni Code Mode gateway v6.8.5: Universal CLI/Coding-Agent Skills Suite & Enterprise Plugin Option, Skills over MCP (SEP-2640), Postgres HA Tasks (GA), Governance-Driven Elicitation (form/url), Streaming File Uploads (SEP-2356), PgWirePool, and Governance Studio UI.",
+  "version": "7.0.0",
+  "description": "High-performance enterprise Model Context Protocol (MCP) & Omni Code Mode gateway v7.0.0: RFC 9728 path-scoped OAuth 2.1 + EMA/ID-JAG + opt-in builtin-oauth-as, 256 KiB chunked streaming downloads + Wasm ABI v2 write path, MCP Apps (ui://omni/*), Context/Token Savings ROI telemetry, Cloud-Agnostic K8s Helm Chart, SEP-2640 Skills, Tasks GA, and Governance Studio UI.",
   "main": "bin/omni-mcp.js",
   "bin": {
     "omni-mcp": "bin/omni-mcp.js",

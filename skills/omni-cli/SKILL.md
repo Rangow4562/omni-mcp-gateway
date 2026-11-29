@@ -3,9 +3,11 @@ name: omni-cli
 description: Operate OmniMCP from any terminal or CLI-first coding agent using omni, aifx, omni-gateway, or npx @rangow2260/omni-mcp for tool search, projected calls, Code Mode, skills installation, enterprise plugin packaging, Wasm registration, and migrations.
 ---
 
-# OmniMCP CLI Skill (`v6.8.5`)
+# OmniMCP CLI Skill (`v7.0.0`)
 
-Use this skill when driving OmniMCP from a shell or CLI-first coding agent. All commands work interchangeably via `omni`, `aifx`, `omni-gateway`, or `npx -y @rangow2260/omni-mcp`.
+Use this skill when driving OmniMCP from a shell or CLI-first coding agent. All commands work interchangeably via `omni`, `aifx`, `omni-gateway`, or pinned `npx @rangow2260/omni-mcp@7.0.0`.
+
+> **Safety & RBAC Note**: Read-only discovery commands (`list`, `search`, `types`, `skills list`) require `Agent` role. Mutating commands (`import`, `wasm register`, `skills publish`, `migrate`) require `Admin` RBAC credentials supplied via environment variables (`OMNI_AUTH_TOKEN`, `OMNI_DATABASE_URL`) — never pass secrets in CLI arguments.
 
 ## 1. Quick Discovery & Tool Invocation
 
@@ -86,7 +88,9 @@ omni plugin verify ./dist/mdm-bundle
 ```bash
 omni import ./mcp.json
 omni wasm register custom_srv calc ./calc.wasm --description "Sandboxed calculator"
-omni migrate --to-v6.8.5 --target postgres --database-url "$OMNI_DATABASE_URL"
+# Supply database credentials via the OMNI_DATABASE_URL environment variable (never in CLI argv)
+export OMNI_DATABASE_URL="postgres://omni_user@db.internal:5432/omni_mcp"
+omni migrate --to-v7.0.0 --target postgres
 omni bench --iterations 1000
 ```
 

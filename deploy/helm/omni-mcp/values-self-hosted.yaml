@@ -1,0 +1,21 @@
+# Self-Hosted Kubernetes preset (k3s / OpenShift / bare-metal) — PostgreSQL BYTEA zero-object-store HA
+gateway:
+  publicBaseUrl: "https://mcp.internal.example.com"
+  enableFileUploadsExtension: true
+
+storage:
+  backend: postgres
+  pgPoolSize: 8
+
+fileStorage:
+  backend: postgres
+
+ingress:
+  enabled: true
+  className: nginx
+  host: mcp.internal.example.com
+  tlsSecretName: omni-mcp-selfhosted-tls
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"

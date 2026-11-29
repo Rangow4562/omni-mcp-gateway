@@ -114,6 +114,10 @@ pub type WasmToolCallback =
 /// Host callback type for read-only byte-range file reads in Wasm Guest ABI v2 (`v6.8.0`).
 pub type WasmFileReader = Arc<dyn Fn(&str, u64, usize) -> Result<Vec<u8>, String> + Send + Sync>;
 
+/// Host callback type for outbound artifact commits in Wasm Guest ABI v2 (`v7.0.0`).
+pub type WasmFileCommitter =
+    Arc<dyn Fn(&str, &str, &[u8]) -> Result<crate::models::FileBlobRecord, String> + Send + Sync>;
+
 /// Read-only attached file descriptor exposed to a Wasm Guest via ABI v2 (`omni::file_stat` /
 /// `omni::file_read_chunk`) with zero ambient filesystem access.
 #[derive(Clone)]
@@ -123,8 +127,11 @@ pub struct WasmAttachedFile {
     pub reader: WasmFileReader,
 }
 
-/// Maximum single chunk read permitted by `omni::file_read_chunk` (256 KiB).
+/// Maximum single chunk read/write permitted by Wasm ABI v2 (256 KiB).
 pub const MAX_WASM_FILE_CHUNK_BYTES: usize = 256 * 1024;
+
+/// Maximum aggregate outbound artifact bytes a single Wasm invocation may buffer/commit (16 MiB).
+pub const MAX_WASM_ARTIFACT_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 
 struct WasmHostState {
     logs: Vec<String>,
@@ -136,6 +143,10 @@ struct WasmHostState {
     intermediate_bytes: usize,
     cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
     attached_files: BTreeMap<String, WasmAttachedFile>,
+    file_committer: Option<WasmFileCommitter>,
+    write_buffers: BTreeMap<u32, Vec<u8>>,
+    total_written_bytes: usize,
+    committed_artifacts: Vec<crate::models::FileBlobRecord>,
     cancelled: bool,
 }
 
@@ -485,6 +496,160 @@ impl WasmSandboxExecutor {
             },
         );
 
+        // Wasm Guest ABI v2 (v7.0.0): `omni::file_write_chunk(handle, ptr, len) -> i32`
+        let _ = linker.func_wrap(
+            "omni",
+            "file_write_chunk",
+            |mut caller: Caller<'_, WasmHostState>, handle: i32, ptr: i32, len: i32| -> i32 {
+                if let Some(ref flag) = caller.data().cancel_flag {
+                    if flag.load(Ordering::Relaxed) {
+                        caller.data_mut().cancelled = true;
+                        let _ = caller.set_fuel(0);
+                        return -2;
+                    }
+                }
+                if handle < 0 || ptr < 0 || len < 0 || (len as usize) > MAX_WASM_FILE_CHUNK_BYTES {
+                    return -1;
+                }
+                let ulen = len as usize;
+                if ulen == 0 {
+                    return 0;
+                }
+                if caller.data().total_written_bytes.saturating_add(ulen)
+                    > MAX_WASM_ARTIFACT_TOTAL_BYTES
+                {
+                    return -4;
+                }
+                let mem = match caller.get_export("memory").and_then(|e| e.into_memory()) {
+                    Some(m) => m,
+                    None => return -1,
+                };
+                let mem_size = mem.data_size(&caller);
+                if (ptr as usize)
+                    .checked_add(ulen)
+                    .map_or(true, |end| end > mem_size)
+                {
+                    return -1;
+                }
+                let fuel_cost = ((ulen.div_ceil(1024) as u64) * 20).max(50);
+                if let Ok(rem) = caller.get_fuel() {
+                    if rem < fuel_cost {
+                        let _ = caller.set_fuel(0);
+                        return -3;
+                    }
+                    let _ = caller.set_fuel(rem - fuel_cost);
+                }
+                let mut buf = vec![0u8; ulen];
+                if mem.read(&caller, ptr as usize, &mut buf).is_err() {
+                    return -1;
+                }
+                let state = caller.data_mut();
+                state.total_written_bytes += ulen;
+                state
+                    .write_buffers
+                    .entry(handle as u32)
+                    .or_default()
+                    .extend_from_slice(&buf);
+                len
+            },
+        );
+
+        // Wasm Guest ABI v2 (v7.0.0): `omni::file_commit(handle, name_ptr, name_len, mime_ptr, mime_len, out_id_ptr, out_id_cap) -> i32`
+        let _ = linker.func_wrap(
+            "omni",
+            "file_commit",
+            |mut caller: Caller<'_, WasmHostState>,
+             handle: i32,
+             name_ptr: i32,
+             name_len: i32,
+             mime_ptr: i32,
+             mime_len: i32,
+             out_id_ptr: i32,
+             out_id_cap: i32|
+             -> i32 {
+                if handle < 0
+                    || name_ptr < 0
+                    || name_len <= 0
+                    || name_len > 256
+                    || mime_ptr < 0
+                    || mime_len <= 0
+                    || mime_len > 128
+                    || out_id_ptr < 0
+                    || out_id_cap <= 0
+                {
+                    return -1;
+                }
+                let committer = match caller.data().file_committer.clone() {
+                    Some(c) => c,
+                    None => return -5,
+                };
+                let mem = match caller.get_export("memory").and_then(|e| e.into_memory()) {
+                    Some(m) => m,
+                    None => return -1,
+                };
+                let mem_size = mem.data_size(&caller);
+                if (name_ptr as usize)
+                    .checked_add(name_len as usize)
+                    .map_or(true, |e| e > mem_size)
+                    || (mime_ptr as usize)
+                        .checked_add(mime_len as usize)
+                        .map_or(true, |e| e > mem_size)
+                    || (out_id_ptr as usize)
+                        .checked_add(out_id_cap as usize)
+                        .map_or(true, |e| e > mem_size)
+                {
+                    return -1;
+                }
+                let mut name_buf = vec![0u8; name_len as usize];
+                let mut mime_buf = vec![0u8; mime_len as usize];
+                if mem.read(&caller, name_ptr as usize, &mut name_buf).is_err()
+                    || mem.read(&caller, mime_ptr as usize, &mut mime_buf).is_err()
+                {
+                    return -1;
+                }
+                let filename = match std::str::from_utf8(&name_buf) {
+                    Ok(s) => s.to_string(),
+                    Err(_) => return -1,
+                };
+                let mime_type = match std::str::from_utf8(&mime_buf) {
+                    Ok(s) => s.to_string(),
+                    Err(_) => return -1,
+                };
+                let data = caller
+                    .data_mut()
+                    .write_buffers
+                    .remove(&(handle as u32))
+                    .unwrap_or_default();
+                let fuel_cost = ((data.len().div_ceil(1024) as u64) * 10).max(100);
+                if let Ok(rem) = caller.get_fuel() {
+                    if rem < fuel_cost {
+                        let _ = caller.set_fuel(0);
+                        return -3;
+                    }
+                    let _ = caller.set_fuel(rem - fuel_cost);
+                }
+                let meta = match committer(&filename, &mime_type, &data) {
+                    Ok(m) => m,
+                    Err(_) => return -6,
+                };
+                let id_len = {
+                    let id_bytes = meta.file_id.as_bytes();
+                    if id_bytes.len() > out_id_cap as usize {
+                        return -7;
+                    }
+                    if mem
+                        .write(&mut caller, out_id_ptr as usize, id_bytes)
+                        .is_err()
+                    {
+                        return -1;
+                    }
+                    id_bytes.len() as i32
+                };
+                caller.data_mut().committed_artifacts.push(meta);
+                id_len
+            },
+        );
+
         linker
     }
 
@@ -521,6 +686,10 @@ impl WasmSandboxExecutor {
             intermediate_bytes: 0,
             cancel_flag: None,
             attached_files: BTreeMap::new(),
+            file_committer: None,
+            write_buffers: BTreeMap::new(),
+            total_written_bytes: 0,
+            committed_artifacts: Vec::new(),
             cancelled: false,
         };
         let mut store = Store::new(&engine, host_state);
@@ -647,6 +816,28 @@ impl WasmSandboxExecutor {
         attached_files: Vec<WasmAttachedFile>,
         cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
     ) -> CodeOutput {
+        self.execute_wasm_abi_v2_with_artifacts(
+            wasm_bytes,
+            input_json,
+            tool_callback,
+            attached_files,
+            None,
+            cancel_flag,
+        )
+    }
+
+    /// Wasm Guest ABI v2 (`v7.0.0`): extends ABI v2 with outbound artifact write/commit
+    /// (`omni::file_write_chunk`, `omni::file_commit`) attaching `_meta["io.modelcontextprotocol/files"]`
+    /// and `resource_link` entries to the execution result.
+    pub fn execute_wasm_abi_v2_with_artifacts(
+        &self,
+        wasm_bytes: &[u8],
+        input_json: &JsonValue,
+        tool_callback: Option<WasmToolCallback>,
+        attached_files: Vec<WasmAttachedFile>,
+        file_committer: Option<WasmFileCommitter>,
+        cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> CodeOutput {
         if let Some(ref flag) = cancel_flag {
             if flag.load(Ordering::Relaxed) {
                 return Self::err_output(
@@ -708,6 +899,10 @@ impl WasmSandboxExecutor {
             intermediate_bytes: 0,
             cancel_flag,
             attached_files: attached_map,
+            file_committer,
+            write_buffers: BTreeMap::new(),
+            total_written_bytes: 0,
+            committed_artifacts: Vec::new(),
             cancelled: false,
         };
         let mut store = Store::new(&engine, host_state);
@@ -924,7 +1119,50 @@ impl WasmSandboxExecutor {
             JsonValue::parse(&out_str).unwrap_or_else(|_| JsonValue::Str(out_str.into_owned()))
         };
 
-        let redacted_result = PIIRedactor::redact_payload(&result_val);
+        let mut redacted_result = PIIRedactor::redact_payload(&result_val);
+        let committed = store.data().committed_artifacts.clone();
+        if !committed.is_empty() {
+            let public_base = crate::config::get_config().public_base_url;
+            let mut file_entries = Vec::new();
+            let mut links = Vec::new();
+            for meta in &committed {
+                let tok = crate::storage::FileBlobStore::sign_token("download", &meta.file_id);
+                let out = crate::extension::file_uploads::build_outbound_file_result(
+                    &public_base,
+                    meta,
+                    &tok,
+                );
+                if let Some(fmeta) = out
+                    .get("_meta")
+                    .and_then(|m| m.get(crate::models::EXT_MCP_FILES))
+                {
+                    file_entries.push(fmeta.clone());
+                }
+                if let Some(c) = out
+                    .get("content")
+                    .and_then(|a| a.as_array())
+                    .and_then(|a| a.first())
+                {
+                    links.push(c.clone());
+                }
+            }
+            if !redacted_result.is_object() {
+                redacted_result = json!({ "value": redacted_result });
+            }
+            redacted_result.insert("content", JsonValue::Array(links));
+            let files_val = if file_entries.len() == 1 {
+                file_entries.into_iter().next().unwrap()
+            } else {
+                JsonValue::Array(file_entries)
+            };
+            if let Some(meta_obj) = redacted_result.get_mut("_meta") {
+                meta_obj.insert(crate::models::EXT_MCP_FILES, files_val);
+            } else {
+                let mut m = JsonValue::object();
+                m.insert(crate::models::EXT_MCP_FILES, files_val);
+                redacted_result.insert("_meta", m);
+            }
+        }
         let out_bytes = redacted_result.to_string_compact().len();
 
         CodeOutput {

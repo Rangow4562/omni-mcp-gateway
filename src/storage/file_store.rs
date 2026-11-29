@@ -850,16 +850,36 @@ impl FileBlobStore {
         }
     }
 
-    /// Generates an HMAC-SHA256 signed upload/download token scoped to `(purpose, id)`.
-    pub fn sign_token(purpose: &str, id: &str) -> String {
-        let msg = format!("omni-file:{}:{}", purpose, id);
+    /// Generates an HMAC-SHA256 signed upload/download token scoped to `(purpose, id, expires_at)`.
+    pub fn sign_token_with_expiry(purpose: &str, id: &str, expires_at_epoch: u64) -> String {
+        let msg = format!("omni-file:{}:{}:{}", purpose, id, expires_at_epoch);
         let mac = hmac_sha256(continuation_key().as_bytes(), msg.as_bytes());
-        hex_encode(&mac)
+        format!("{}.{}", expires_at_epoch, hex_encode(&mac))
     }
 
+    /// Generates an HMAC-SHA256 signed upload/download token with a 15-minute default expiry.
+    pub fn sign_token(purpose: &str, id: &str) -> String {
+        let expires_at = (now_epoch_secs() as u64).saturating_add(900);
+        Self::sign_token_with_expiry(purpose, id, expires_at)
+    }
+
+    /// Verifies an HMAC-SHA256 signed upload/download token and rejects expired tokens
+    /// even before the background reaper removes the underlying blob.
     pub fn verify_token(purpose: &str, id: &str, token: &str) -> bool {
-        let expected = Self::sign_token(purpose, id);
-        constant_time_eq(expected.as_bytes(), token.as_bytes())
+        let Some((exp_str, sig_hex)) = token.split_once('.') else {
+            return false;
+        };
+        let Ok(expires_at) = exp_str.parse::<u64>() else {
+            return false;
+        };
+        if (now_epoch_secs() as u64) > expires_at {
+            return false;
+        }
+        let expected_full = Self::sign_token_with_expiry(purpose, id, expires_at);
+        let Some((_, expected_sig)) = expected_full.split_once('.') else {
+            return false;
+        };
+        constant_time_eq(expected_sig.as_bytes(), sig_hex.as_bytes())
     }
 
     /// Ingests an uploaded file payload, verifies size cap, computes SHA-256, stores in the

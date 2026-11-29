@@ -1,0 +1,19 @@
+# Turnkey zero-IdP overlay for OmniMCP binaries compiled with --features builtin-oauth-as
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: omni-mcp
+spec:
+  template:
+    spec:
+      containers:
+        - name: omni-mcp
+          env:
+            - name: OMNI_REQUIRE_MCP_AUTH
+              value: "true"
+            - name: OMNI_PUBLIC_BASE_URL
+              value: "https://mcp.example.com"
+            - name: OMNI_OAUTH_AUTHORIZATION_SERVERS
+              value: "https://mcp.example.com/oauth"
+            - name: OMNI_OAUTH_AS_ALLOW_DCR
+              value: "true"

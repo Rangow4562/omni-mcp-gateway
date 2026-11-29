@@ -2,6 +2,33 @@
 
 All notable changes to Omni MCP. Per-release narrative notes live in [`docs/`](docs/).
 
+## [7.0.0] - 2026-11-29
+
+### Breaking Security & Protocol Defaults
+- **Absolute RFC 9728 `WWW-Authenticate` `resource_metadata`**: `unauthorized_response()` now emits absolute path-scoped `Bearer resource_metadata="{public_base_url}/.well-known/oauth-protected-resource{scope_suffix}"`.
+- **Production OAuth Callback Guard**: Raw `?access_token=` query parameters on `/api/v1/oauth/callback` are rejected with HTTP `400` when `OMNI_ENV=production`.
+- **MCP `2026-07-28` Capability Hygiene**: `build_server_capabilities()` omits legacy `"logging": {}` when negotiated protocol version is `>= "2026-07-28"`.
+
+### Added
+- **RFC 9728 Path-Scoped Discovery & `2026-07-28` Deprecation Scoping**:
+  - Prefix-aware `GET /.well-known/oauth-protected-resource[/*]` driven by `OMNI_PUBLIC_BASE_URL` and `OMNI_OAUTH_AUTHORIZATION_SERVERS`.
+  - Structured deprecation warnings, Merkle audit entries, `_meta.deprecationWarning`, and `OMNI_STRICT_2026_DEPRECATIONS=true` hard-rejection for `sampling/createMessage` across inbound RPC and `UpstreamCallbackHub`.
+- **Unified OAuth 2.1 Engine (`src/server/oauth_as.rs`)**:
+  - Always-available RFC 8414 `GET /.well-known/oauth-authorization-server` and RFC 7523 EMA/ID-JAG `POST /oauth/token` (`grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`, `client_secret_post` + `private_key_jwt`, `OMNI_EMA_TRUSTED_ISSUERS`, no `refresh_token`).
+  - RFC 9207 `iss` validation on `/api/v1/oauth/callback`.
+  - Opt-in self-contained OAuth 2.1 Authorization Server (`--features builtin-oauth-as`, zero new Cargo crates): `GET /oauth/authorize` (PKCE `S256` + CIMD + RFC 9207 `iss`), gated `POST /oauth/register` (`OMNI_OAUTH_AS_ALLOW_DCR`), `POST /oauth/token` (`authorization_code` + single-use rotating `refresh_token`), backed by `ChaCha20-Poly1305` encrypted `omni_oauth_as_tokens` across WAL, SQLite, and Postgres.
+- **256 KiB Chunked Streaming Downloads & Wasm ABI v2 Write Path**:
+  - Async & sync `listener.rs` streaming interception for `GET /api/v1/files/download/:file_id` via `FileBlobStore::read_range()` with sanitized `Content-Disposition: attachment`, `X-Content-Type-Options: nosniff`, expiring HMAC tokens, `OMNI_FILE_DOWNLOAD_ALLOWED_ORIGINS`, and modular `FileTransferWireAdapter`.
+  - Fuel-metered Wasm ABI v2 `omni::file_write_chunk` and `omni::file_commit` host imports attaching `_meta["io.modelcontextprotocol/files"]` + `resource_link`.
+- **MCP Apps (`io.modelcontextprotocol/apps`, `src/extension/mcp_apps.rs`)**:
+  - Self-contained inline Governance Studio views (`ui://omni/approval-card`, `ui://omni/task-drawer`, `ui://omni/codemode-dst`) served via `resources/list` & `resources/read` (`text/html;profile=mcp-app`) and linked via `_meta.ui.resourceUri`.
+- **Per-Skill & Per-Task Context/Token Savings ROI Telemetry (`src/telemetry/token_savings.rs`)**:
+  - Sharded `TokenSavingsTracker` hooked into `get_codemode_types`, `_projection`, and Code Mode VM, exporting Prometheus `/metrics` (`omni_tokens_{raw,emitted,saved}_total`), `GET /api/v1/telemetry/token-savings` (`AuthRole::Operator`), and Governance Studio **Observability → Context & Token ROI**.
+- **Cloud-Agnostic Kubernetes Helm Chart & Any-IdP Overlays**:
+  - Added `deploy/helm/omni-mcp/` with presets for AWS EKS (`s3`), GCP GKE (`gcs`), Azure AKS (`azure`), and Self-Hosted (`postgres`), plus `deploy/k8s/overlays/{keycloak,workos-authkit,okta-auth0,builtin-oauth-as}/` and hardened `docker-compose.yml`.
+- **OpenAPI `3.1.0`, `skills.sh` Audit Cleanliness & Automated CI Drift Guards**:
+  - Upgraded `/openapi.json` to `3.1.0`, remediated all `skills/*` bundles, synchronized `README.md`, and added `tests/v7_0_0_major_upgrade_tests.rs` + `tests/ci_drift_guards.rs`.
+
 ## [6.8.5] - 2026-11-28
 
 ### Added

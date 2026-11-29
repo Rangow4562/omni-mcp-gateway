@@ -1,0 +1,20 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: omni-mcp
+spec:
+  template:
+    spec:
+      containers:
+        - name: omni-mcp
+          env:
+            - name: OMNI_REQUIRE_MCP_AUTH
+              value: "true"
+            - name: OMNI_OAUTH_AUTHORIZATION_SERVERS
+              value: "https://corp.okta.com/oauth2/default"
+            - name: OMNI_OIDC_ISSUER
+              value: "https://corp.okta.com/oauth2/default"
+            - name: OMNI_OIDC_JWKS_URI
+              value: "https://corp.okta.com/oauth2/default/v1/keys"
+            - name: OMNI_EMA_TRUSTED_ISSUERS
+              value: "https://identity.anthropic.com/issuers/org_replace_me,https://corp.okta.com/oauth2/default"

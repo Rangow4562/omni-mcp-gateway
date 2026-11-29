@@ -1,0 +1,21 @@
+# Azure AKS preset — Azure Blob Storage backend
+gateway:
+  publicBaseUrl: "https://mcp.azure.example.com"
+  enableFileUploadsExtension: true
+
+fileStorage:
+  backend: azure
+  existingSecret: omni-mcp-azure-creds
+  azure:
+    account: "omnimcpartifacts"
+    container: "artifacts"
+
+ingress:
+  enabled: true
+  className: webapprouting.kubernetes.azure.com
+  host: mcp.azure.example.com
+  tlsSecretName: omni-mcp-aks-tls
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-buffering: "off"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"

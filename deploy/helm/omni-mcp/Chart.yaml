@@ -1,0 +1,15 @@
+apiVersion: v2
+name: omni-mcp
+description: Cloud-agnostic enterprise OmniMCP Gateway v7.0.0 (EKS, GKE, AKS, OpenShift, k3s, bare-metal)
+type: application
+version: 7.0.0
+appVersion: "7.0.0"
+keywords:
+  - mcp
+  - model-context-protocol
+  - ai-gateway
+  - oauth2
+  - rust
+home: https://github.com/Rangow4562/omni-mcp-gateway
+sources:
+  - https://github.com/Rangow4562/omni-mcp-gateway

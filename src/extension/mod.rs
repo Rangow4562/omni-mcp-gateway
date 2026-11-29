@@ -1,5 +1,6 @@
 pub mod aifx;
 pub mod file_uploads;
+pub mod mcp_apps;
 pub mod omni_mcp;
 pub mod plugin;
 

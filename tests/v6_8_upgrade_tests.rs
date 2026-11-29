@@ -87,7 +87,11 @@ fn test_v6_8_capability_negotiation_and_server_discover_all_surfaces() {
     assert!(meta2.elicitation_url);
 
     // 2. Feature-gating of io.modelcontextprotocol/files
-    let caps_default = build_server_capabilities(&cfg, CapabilityScope::Global);
+    let caps_default = build_server_capabilities(
+        &cfg,
+        CapabilityScope::Global,
+        omni_mcp::models::LATEST_MCP_PROTOCOL_VERSION,
+    );
     let exts_default = caps_default.get("extensions").expect("extensions present");
     assert!(exts_default.get(EXT_MCP_TASKS).is_some());
     assert!(exts_default.get(EXT_MCP_SKILLS).is_some());
@@ -173,7 +177,11 @@ fn test_v6_8_capability_negotiation_and_server_discover_all_surfaces() {
     // 5. Enable file uploads and verify advertisement + negotiation succeeds
     cfg.enable_file_uploads_extension = true;
     set_config(cfg.clone());
-    let caps_enabled = build_server_capabilities(&cfg, CapabilityScope::Global);
+    let caps_enabled = build_server_capabilities(
+        &cfg,
+        CapabilityScope::Global,
+        omni_mcp::models::LATEST_MCP_PROTOCOL_VERSION,
+    );
     assert!(caps_enabled
         .get("extensions")
         .and_then(|e| e.get(EXT_MCP_FILES))
@@ -564,6 +572,7 @@ fn test_v6_8_elicitation_form_secret_guard_and_cross_pod_url_oauth() {
         token_url: "https://api.linear.app/oauth/token".to_string(),
         client_id: "omni-client".to_string(),
         redirect_uri: "https://gateway.example.com/api/v1/oauth/callback".to_string(),
+        expected_issuer: None,
         created_at: 1700000000.0,
         expires_at: 2900000000.0,
     });
@@ -1785,6 +1794,7 @@ fn test_v6_8_audit_gaps_closed() {
             token_url: "https://example.com/token".to_string(),
             client_id: "cid".to_string(),
             redirect_uri: "https://example.com/cb".to_string(),
+            expected_issuer: None,
             created_at: 1.0,
             expires_at: 100.0,
         });

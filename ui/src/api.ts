@@ -281,3 +281,7 @@ export async function fetchPluginManifest(params: {
   if (params.transport) qs.set('transport', params.transport);
   return apiFetch<PluginManifestResponse>(`/api/v1/plugin/manifest?${qs.toString()}`);
 }
+
+export async function fetchTokenSavings(): Promise<import('./types').TokenSavingsResponse> {
+  return apiFetch<import('./types').TokenSavingsResponse>('/api/v1/telemetry/token-savings');
+}

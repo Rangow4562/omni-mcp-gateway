@@ -18,6 +18,7 @@ impl ResponseProjectionEngine {
             return response_data.clone();
         }
 
+        let raw_bytes = response_data.to_string_compact().len();
         let mut result = JsonValue::object();
         for path in paths {
             let parts: Vec<&str> = path.trim().split('.').filter(|s| !s.is_empty()).collect();
@@ -25,6 +26,15 @@ impl ResponseProjectionEngine {
                 Self::extract_nested_path(response_data, &parts, &mut result);
             }
         }
+        let emitted_bytes = result.to_string_compact().len();
+        crate::telemetry::global_token_savings().record(
+            "projection",
+            None,
+            None,
+            None,
+            raw_bytes,
+            emitted_bytes,
+        );
         result
     }
 
