@@ -40,15 +40,15 @@
         "note": "Scripts run in the in-process VM and fan out to translated services."
       },
       {
-        "id": "v68-surfaces",
-        "label": "New in v6.8.0",
+        "id": "v70-surfaces",
+        "label": "New in v7.0.0",
         "focus": [
-          "skills",
-          "tasks",
+          "security",
           "files",
-          "security"
+          "codemode",
+          "gateway"
         ],
-        "note": "Skills over MCP, HA-backed Tasks, elicitation governance, streaming file uploads."
+        "note": "RFC 9728/9207 discovery, OAuth 2.1 AS, 256 KiB chunked downloads, Wasm ABI v2 write path, MCP Apps."
       }
     ]
   },
@@ -57,7 +57,7 @@
       "id": "ui",
       "type": "frontend",
       "label": "Fleet & Studio UI",
-      "sublabel": "Studio v4 · Skills · Tasks · Inbox",
+      "sublabel": "Studio v4 · MCP Apps · Token ROI",
       "pos": [
         15,
         70
@@ -99,8 +99,8 @@
     {
       "id": "security",
       "type": "security",
-      "label": "Security Charter",
-      "sublabel": "ABAC · elicitation · PII redaction",
+      "label": "Security & OAuth 2.1",
+      "sublabel": "ABAC · RFC 9728/9207 · EMA/ID-JAG",
       "pos": [
         410,
         215
@@ -158,7 +158,7 @@
       "id": "codemode",
       "type": "backend",
       "label": "Code Mode",
-      "sublabel": "AST VM · Wasm ABI v2",
+      "sublabel": "AST VM · Wasm ABI v2 read/write",
       "pos": [
         800,
         70
@@ -187,8 +187,8 @@
     {
       "id": "files",
       "type": "backend",
-      "label": "File Uploads",
-      "sublabel": "FileBlobBackend · s3/gcs/azure",
+      "label": "File Transfers",
+      "sublabel": "256 KiB chunks · s3/gcs/azure",
       "pos": [
         410,
         340
@@ -306,7 +306,7 @@
       "id": "server-files",
       "from": "server",
       "to": "files",
-      "label": "chunked upload"
+      "label": "chunked up/down"
     },
     {
       "id": "gateway-tasks",
@@ -320,28 +320,27 @@
       "dot": "cyan",
       "title": "Entry points & governance",
       "items": [
-        "HTTP :8080 or --stdio; unified 2026-07-28 capabilities and server/discover across every MCP mount",
-        "Studio v4: Skills Studio, Tasks Monitor, unified Approval & Elicitation Inbox",
+        "HTTP :8080 or --stdio; unified 2026-07-28 capabilities with strict deprecation scoping",
+        "Path-scoped RFC 9728 discovery with absolute WWW-Authenticate resource_metadata",
         "ABAC charter + elicitation policy, 16-shard rate limiting, DFA PII redaction, Merkle audit"
       ]
     },
     {
       "dot": "emerald",
-      "title": "Control plane & HA state",
+      "title": "Identity, control plane & HA state",
       "items": [
-        "CoW Arc routing with canary, fallback, breakers; bounded PgWirePool (OMNI_PG_POOL_SIZE=8)",
-        "LISTEN/NOTIFY channel dispatch keeps task updates out of registry reload storms",
-        "SkillEngine merges curated skills with auto-synthesized Code Mode playbooks",
-        "HA OAuth flows & ChaCha20-Poly1305 tokens; omni migrate --to-v6.8"
+        "Always-on OAuth 2.1 EMA/ID-JAG (RFC 8414/7523): private_key_jwt, short-lived Bearer tokens",
+        "RFC 9207 iss-hardened callbacks; opt-in builtin-oauth-as with PKCE S256 and ChaCha20-Poly1305",
+        "CoW routing with canary, fallback, breakers; bounded PgWirePool and LISTEN/NOTIFY task dispatch"
       ]
     },
     {
       "dot": "violet",
-      "title": "Code Mode, tasks & files",
+      "title": "Code Mode, transfers & cloud",
       "items": [
-        "AST VM (~100 µs) with wasmi sandbox; Wasm ABI v2 adds file_stat / file_read_chunk",
-        "GA Tasks: Postgres HA, CAS transitions, 60 s TTL reaper, cooperative cancel + Saga unwind",
-        "Opt-in uploads: 64 MiB chunked bypass; FileBlobBackend for s3, gcs, azure, local, http"
+        "AST VM (~100 µs) with wasmi sandbox; Wasm ABI v2 adds fuel-metered file_write_chunk / file_commit",
+        "256 KiB chunked downloads via read_range(): sanitized headers, nosniff, expiring HMAC tokens",
+        "Token ROI telemetry on /metrics + Studio; cloud-agnostic Helm and any-IdP overlays, CI drift guards"
       ]
     }
   ]

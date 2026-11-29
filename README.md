@@ -15,7 +15,7 @@
 <p>
   <a href="#why-omnimcp">Why</a> ·
   <a href="#installation-across-all-operating-systems">Quick start & OS binaries</a> ·
-  <a href="#release-evolution-v40--v68">What's new in v6.8</a> ·
+  <a href="#release-evolution-v40--v70">What's new in v7.0</a> ·
   <a href="#architecture-diagram">Architecture</a> ·
   <a href="#authoritative-json-rpc-20-error-code-contract--320xx-table">Error contract</a> ·
   <a href="#available-endpoints--apis">Endpoints & tools</a> ·
@@ -26,7 +26,7 @@
 
 </div>
 
-**OmniMCP** (`omni-mcp` `v6.8` — *Skills over MCP, Postgres HA Tasks, Governance-Driven Elicitation, Streaming File Uploads & Wasm Guest ABI v2*) is a high-performance **Rust** Model Context Protocol (MCP) management platform and runtime gateway. It unifies external stdio/HTTP MCP fleets, Virtual Tool Groups, OpenAPI/Protobuf/Thrift services, and an in-process **Code Mode** sandbox behind one governed, sub-millisecond gateway.
+**OmniMCP** (`omni-mcp` `v7.0.0` — *Full 2026 MCP Stack, Unified OAuth 2.1/EMA, Chunked File Downloads & Wasm Write ABI, MCP Apps, Token Savings ROI & Multi-Cloud Kubernetes*) is a high-performance **Rust** Model Context Protocol (MCP) management platform and runtime gateway. It unifies external stdio/HTTP MCP fleets, Virtual Tool Groups, OpenAPI/Protobuf/Thrift services, and an in-process **Code Mode** sandbox behind one governed, sub-millisecond gateway.
 
 - **Unified External MCP Fleet & Tool Groups.** Supervise external stdio (`crates/omni-process-guard`) and HTTP/HTTPS (`rustls`) MCP servers with live SSE telemetry, health checks, and scoped Virtual Tool Groups in the React/Vite Fleet & Studio UI.
 - **Native Code Mode (`codemode`) & Wasm Sandbox.** Compiles tool schemas into compact `declare namespace codemode` TypeScript `.d.ts` definitions ($65\%\text{–}95\%$ token compression) and executes procedural scripts in an in-process AST VM ($\sim 100\ \mu\text{s}$) or `wasmi` WebAssembly sandbox with resumable WAL approval gates.
@@ -40,7 +40,7 @@
 
 Raw multi-server MCP setups degrade quickly as tool counts grow:
 
-| ❌ Connecting raw MCP servers directly | ✅ Routing through OmniMCP (`v6.8`) |
+| ❌ Connecting raw MCP servers directly | ✅ Routing through OmniMCP (`v7.0.0`) |
 | :--- | :--- |
 | Loads thousands of flat JSON schemas into every prompt, burning context tokens | Compiles schemas into compact `.d.ts` definitions and pre-injects top-$K$ via Okapi BM25 ($k_1 = 1.2, b = 0.75$) |
 | Forces slow multi-turn tool ping-pong for filtering, joins, and loops | Executes procedural `codemode` scripts with SSA auto-parallelization (`Stmt::ParallelWave`) and vectorized `PhysicalExpr` columnar pushdown |
@@ -64,9 +64,20 @@ Raw multi-server MCP setups degrade quickly as tool counts grow:
 
 ---
 
-## Release Evolution (`v4.0` → `v6.8`)
+## Release Evolution (`v4.0` → `v7.0`)
 
 <details open>
+<summary><strong>🚀 Version 7.0 — Full 2026 MCP Stack, Unified OAuth 2.1/EMA, Chunked Downloads & Wasm Write ABI, MCP Apps, Token ROI & Multi-Cloud K8s</strong></summary>
+
+- **RFC 9728 Path-Scoped Discovery, Unified OAuth 2.1 / EMA (ID-JAG) & Built-In AS**: Prefix-aware `/.well-known/oauth-protected-resource[/*]`, absolute `WWW-Authenticate` `resource_metadata`, `GET /.well-known/oauth-authorization-server` (RFC 8414), `POST /oauth/token` RFC 7523 `jwt-bearer` (`client_secret_post` + `private_key_jwt`), RFC 9207 `iss` callback validation, and optional `--features builtin-oauth-as` (PKCE `S256`, CIMD, optional DCR, refresh rotation, `ChaCha20-Poly1305` encrypted `omni_oauth_as_tokens`).
+- **Chunked Outbound File Downloads & Wasm Guest ABI v2 Write Path**: `256 KiB` chunked streaming downloads (`GET /api/v1/files/download/:file_id`) across async & sync listeners, signed expiring tokens, `OMNI_FILE_DOWNLOAD_ALLOWED_ORIGINS` CORS parity, modular SEP-2631 adapter, and fuel-metered `omni::file_write_chunk` + `omni::file_commit` Wasm host imports.
+- **MCP Apps (`io.modelcontextprotocol/apps`) & `2026-07-28` Deprecation Scoping**: Self-contained inline Governance Studio views (`ui://omni/approval-card`, `ui://omni/task-drawer`, `ui://omni/codemode-dst`, `text/html;profile=mcp-app`) + `_meta.ui.resourceUri`; `"logging"` omitted under `2026-07-28` and structured deprecation warnings / `OMNI_STRICT_2026_DEPRECATIONS` gating on `sampling/createMessage` & `roots/list`.
+- **Per-Skill & Per-Task Context/Token Savings ROI**: Sharded `TokenSavingsTracker` exporting Prometheus `omni_tokens_{raw,emitted,saved}_total`, `GET /api/v1/telemetry/token-savings`, and **Context & Token ROI** in Governance Studio `ObservabilityStudio`.
+- **Multi-Cloud Kubernetes Helm Chart, Any-IdP Overlays, OpenAPI `3.1.0` & CI Drift Guards**: Cloud-agnostic `deploy/helm/omni-mcp/` (`values-{aws-eks,gcp-gke,azure-aks,self-hosted}.yaml`) across all 6 `FileBlobBackend` drivers, cloud-agnostic `deploy/k8s/overlays/{keycloak,workos-authkit,okta-auth0,builtin-oauth-as}/`, OpenAPI `3.1.0`, and automated CI OpenAPI/README/REA/`skills.sh` drift guards.
+
+</details>
+
+<details>
 <summary><strong>🚀 Version 6.8 — Skills over MCP, Postgres HA Tasks, Governance-Driven Elicitation & Streaming File Uploads</strong></summary>
 
 - **Unified `2026-07-28` Discovery, Group Isolation & `PgWirePool`**: Unified `build_server_capabilities()` and `server/discover` across `/omni/mcp`, `/groups/<slug>/mcp`, and `/<service>/mcp`; bounded `PgWirePool` (`OMNI_PG_POOL_SIZE=8`); channel-dispatched `LISTEN/NOTIFY` (`omni_registry_changed` vs `omni_task_changed`).
@@ -352,11 +363,11 @@ All gateway, discovery, and Code Mode error states map to compiler-checked const
 
 <p align="center">
   <a href="https://htmlpreview.github.io/?https://github.com/Rangow4562/omni-mcp-gateway/blob/main/docs/omnimcp-architecture.html">
-    <img src="assets/architecture.gif" alt="OmniMCP v6.8.0 Architecture Diagram — Click to open interactive architecture map" width="100%" />
+    <img src="assets/architecture.gif" alt="OmniMCP v7.0.0 Architecture Diagram — Click to open interactive architecture map" width="100%" />
   </a>
 </p>
 
-> **Interactive diagram**: open [docs/omnimcp-architecture.html](https://github.com/Rangow4562/omni-mcp-gateway/blob/main/docs/omnimcp-architecture.html) (or [view live interactive page](https://htmlpreview.github.io/?https://github.com/Rangow4562/omni-mcp-gateway/blob/main/docs/omnimcp-architecture.html)) — a self-contained interactive map of the gateway with guided views for the request path, registry & discovery, and trust & containment.
+> **Interactive diagram**: open [docs/omnimcp-architecture.html](https://github.com/Rangow4562/omni-mcp-gateway/blob/main/docs/omnimcp-architecture.html) (or [view live interactive page](https://htmlpreview.github.io/?https://github.com/Rangow4562/omni-mcp-gateway/blob/main/docs/omnimcp-architecture.html)) — a self-contained interactive `v7.0.0` map of the gateway with guided views for **Primary request path**, **Control plane & HA state**, **Code Mode**, and **New in v7.0.0** (RFC 9728/9207 discovery, OAuth 2.1 AS, 256 KiB chunked downloads, Wasm ABI v2 write path, MCP Apps, and Token ROI).
 
 ```
                     AI Agents / LLMs / Shell Coding Agents
