@@ -8,7 +8,7 @@ description = "Linux vhost-user virtio-fs adapter for OmniMCP virtual filesystem
 [dependencies]
 omni-vfs = { path = "../omni-vfs" }
 omni-vfs-ioctl = { path = "../omni-vfs-ioctl" }
-tokio = { version = "1", features = ["io-util", "net", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "signal", "sync", "time"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"

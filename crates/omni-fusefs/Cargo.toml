@@ -8,7 +8,7 @@ description = "Linux FUSE3 adapter for OmniMCP virtual filesystems"
 [dependencies]
 omni-vfs = { path = "../omni-vfs" }
 omni-vfs-ioctl = { path = "../omni-vfs-ioctl" }
-tokio = { version = "1", features = ["sync", "time"] }
+tokio = { version = "1", features = ["signal", "sync", "time"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
