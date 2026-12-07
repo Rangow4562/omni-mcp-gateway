@@ -1,9 +1,9 @@
 ---
 name: omni-enterprise
-description: Deploy, govern, and operate OmniMCP v7.0.0 in enterprise environments with remote Streamable HTTP, OMNI_REQUIRE_MCP_AUTH, OIDC/JWKS + RFC 9728 path-scoped discovery, EMA/ID-JAG (RFC 7523), opt-in builtin-oauth-as, RBAC, Tool Group isolation, Postgres HA, Multi-Cloud File Blobs, Wasm ABI v2, OTLP tracing, Token Savings ROI telemetry, and Merkle audit verification.
+description: Deploy, govern, and operate OmniMCP v7.1.0 in enterprise environments with remote Streamable HTTP, OMNI_REQUIRE_MCP_AUTH, OIDC/JWKS + RFC 9728 path-scoped discovery, EMA/ID-JAG (RFC 7523), opt-in builtin-oauth-as, RBAC, Tool Group isolation, POSIX VFS (FUSE3 / virtio-fs / omni fs), Postgres HA, Multi-Cloud File Blobs, Wasm ABI v2, OTLP tracing, Token Savings ROI telemetry, and Merkle audit verification.
 ---
 
-# OmniMCP Enterprise Operations & Governance Skill (`v7.0.0`)
+# OmniMCP Enterprise Operations & Governance Skill (`v7.1.0`)
 
 Use this skill when deploying, securing, or distributing OmniMCP across enterprise teams and coding-agent fleets.
 
@@ -18,7 +18,7 @@ When binding to a non-loopback interface (`OMNI_HOST=0.0.0.0`):
 - **Kubernetes Secret Hygiene**: Mount `OMNI_AUTH_SECRET`, `OMNI_DATABASE_URL`, and cloud storage credentials exclusively from Kubernetes `Secret` `envFrom`/`secretKeyRef` — never inline secrets in manifests or CLI flags.
 
 ### RBAC Hierarchy
-- `Agent` (lowest): MCP execution (`/omni/mcp`, `/groups/<slug>/mcp`), `/api/v1/servers`, `/api/v1/groups`, `/api/v1/skills` (GET), `/api/v1/plugin/manifest` (GET), `/api/v1/codemode/eval`.
+- `Agent` (lowest): MCP execution (`/omni/mcp`, `/groups/<slug>/mcp`), `/api/v1/servers`, `/api/v1/groups`, `/api/v1/vfs/tree`, `/api/v1/skills` (GET), `/api/v1/plugin/manifest` (GET), `/api/v1/codemode/eval`.
 - `Operator`: Observability (`/api/v1/traces`, `/api/v1/audit`, `/api/v1/audit/verify`, `/api/v1/tasks` GET).
 - `Approver`: HITL approvals & elicitation (`/api/v1/codemode/resume`, `/api/v1/callbacks/*`, `/api/v1/tasks/*` POST). Separation of Duties enforces that the approver must differ from the initiating actor.
 - `Admin`: Registry mutations, external server onboarding, skill publishing/deletion, Wasm tool registration.

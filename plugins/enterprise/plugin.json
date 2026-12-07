@@ -1,7 +1,7 @@
 {
   "name": "omni-mcp-enterprise",
   "displayName": "Omni MCP Enterprise Gateway",
-  "version": "7.0.0",
+  "version": "7.1.0",
   "description": "Governed Enterprise OmniMCP plugin over remote Streamable HTTP with OIDC/Bearer authentication, Tool Group isolation, SEP-2640 SHA-256 skill verification, and Merkle audit trail.",
   "suggestedPrompts": [
     "Discover tools available inside my enterprise Tool Group",

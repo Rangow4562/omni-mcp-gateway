@@ -165,6 +165,30 @@ export const ToolGroupsStudio: React.FC<ToolGroupsStudioProps> = ({
                   <div style={{ fontSize: '11px', color: '#6ea8fe', marginTop: '3px' }}>
                     POST /groups/{g.slug}/mcp ({g.entries.length} bindings)
                   </div>
+                  <div style={{ display: 'flex', gap: '6px', marginTop: '6px', flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const cmd = `omni mount /mnt/omni-${g.slug} --group ${g.slug}`;
+                        if (navigator?.clipboard?.writeText) void navigator.clipboard.writeText(cmd);
+                        setStatusMsg(`Copied FUSE3 mount command: ${cmd}`);
+                      }}
+                      style={{ background: '#1d2233', color: '#93c5fd', border: '1px solid #2e3752', borderRadius: '4px', padding: '2px 7px', fontSize: '10px', cursor: 'pointer' }}
+                    >
+                      Copy FUSE3 Mount
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const cmd = `omni virtiofs /run/omni-${g.slug}.sock --group ${g.slug}`;
+                        if (navigator?.clipboard?.writeText) void navigator.clipboard.writeText(cmd);
+                        setStatusMsg(`Copied virtio-fs daemon command: ${cmd}`);
+                      }}
+                      style={{ background: '#1d2b24', color: '#6ee7b7', border: '1px solid #2b473a', borderRadius: '4px', padding: '2px 7px', fontSize: '10px', cursor: 'pointer' }}
+                    >
+                      Copy virtio-fs Command
+                    </button>
+                  </div>
                   {g.description && (
                     <div style={{ fontSize: '11px', color: '#888', marginTop: '4px' }}>{g.description}</div>
                   )}

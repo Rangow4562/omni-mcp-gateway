@@ -1,10 +1,10 @@
 import { test, expect } from '@playwright/test';
 
-test.describe('Omni MCP v7.0.0 Fleet, Governance & Observability Studio E2E', () => {
+test.describe('Omni MCP v7.1.0 Fleet, Governance & Observability Studio E2E', () => {
   test('dashboard loads, connects live SSE, and opens all studios', async ({ page }) => {
     await page.goto('/');
     await expect(page.getByText('Omni MCP Gateway')).toBeVisible();
-    await expect(page.getByText('v7.0.0 FLEET READY')).toBeVisible();
+    await expect(page.getByText('v7.1.0 FLEET READY')).toBeVisible();
 
     // Verify Tool Groups Studio opens and renders builder
     await page.getByRole('button', { name: /Tool Groups/i }).click();

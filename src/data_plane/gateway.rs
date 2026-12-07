@@ -374,10 +374,7 @@ impl MCPProxyGateway {
         match engine.read_skill_directory(uri, &scope) {
             Ok(entries) => RPCResponse::ok(
                 request.id.clone(),
-                json!({
-                    "entries": JsonValue::Array(entries),
-                    "resultType": "complete"
-                }),
+                crate::control_plane::SkillEngine::directory_read_mcp_result(uri, entries),
             ),
             Err(e) => RPCResponse::err(request.id.clone(), RPCError::new(INVALID_PARAMS, e)),
         }

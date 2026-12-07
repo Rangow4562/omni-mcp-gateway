@@ -113,7 +113,7 @@ export const Header: React.FC<HeaderProps> = ({
               borderRadius: '12px',
               fontWeight: 600,
             }}>
-              v7.0.0 FLEET READY
+              v7.1.0 FLEET READY
             </span>
             <span
               data-testid="sse-status"

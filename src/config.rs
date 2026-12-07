@@ -59,6 +59,13 @@ pub struct OmniConfig {
     pub file_download_allowed_origins: Vec<String>,
     pub ema_trusted_issuers: Vec<String>,
     pub oauth_as_allow_dcr: bool,
+    // v7.1.0 Virtual Filesystem (VFS / FUSE3 / virtio-fs) Settings
+    pub vfs_mutation_policy: String,
+    pub vfs_max_response_bytes: usize,
+    pub vfs_max_open_handles: usize,
+    pub vfs_max_snapshot_bytes: usize,
+    pub vfs_remote_timeout_ms: u64,
+    pub vfs_remote_max_inflight: usize,
 }
 
 impl Default for OmniConfig {
@@ -288,6 +295,31 @@ impl OmniConfig {
             file_download_allowed_origins: parse_csv_env("OMNI_FILE_DOWNLOAD_ALLOWED_ORIGINS"),
             ema_trusted_issuers: parse_csv_env("OMNI_EMA_TRUSTED_ISSUERS"),
             oauth_as_allow_dcr: parse_bool_env("OMNI_OAUTH_AS_ALLOW_DCR", false),
+            vfs_mutation_policy: env::var("OMNI_VFS_MUTATION_POLICY")
+                .unwrap_or_else(|_| "require-approval".to_string())
+                .trim()
+                .to_lowercase(),
+            vfs_max_response_bytes: env::var("OMNI_VFS_MAX_RESPONSE_BYTES")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(16 * 1024 * 1024),
+            vfs_max_open_handles: env::var("OMNI_VFS_MAX_OPEN_HANDLES")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1024),
+            vfs_max_snapshot_bytes: env::var("OMNI_VFS_MAX_SNAPSHOT_BYTES")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(64 * 1024 * 1024),
+            vfs_remote_timeout_ms: env::var("OMNI_VFS_REMOTE_TIMEOUT_MS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(30_000),
+            vfs_remote_max_inflight: env::var("OMNI_VFS_REMOTE_MAX_INFLIGHT")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .map(|n| n.clamp(1, 256))
+                .unwrap_or(16),
         }
     }
 }

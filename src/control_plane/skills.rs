@@ -355,7 +355,8 @@ impl SkillEngine {
                     entries.push(json!({
                         "uri": format!("skill://{}/{}", skill.slug, dir_path),
                         "name": subdir,
-                        "type": "directory"
+                        "type": "directory",
+                        "mimeType": "inode/directory"
                     }));
                 }
             } else {
@@ -364,12 +365,26 @@ impl SkillEngine {
                     "name": remainder,
                     "type": "file",
                     "mimeType": f.mime_type.clone(),
+                    "size": f.size_bytes as i64,
                     "sizeBytes": f.size_bytes as i64,
+                    "digest": format!("sha256:{}", f.sha256),
                     "sha256": f.sha256.clone()
                 }));
             }
         }
         Ok(entries)
+    }
+
+    /// Formats a `resources/directory/read` MCP result payload containing both the
+    /// spec-compliant `resources` array (consumed by `mcpfs`/VFS clients) and the
+    /// backward-compatible `entries` array.
+    pub fn directory_read_mcp_result(uri: &str, entries: Vec<JsonValue>) -> JsonValue {
+        json!({
+            "uri": uri,
+            "resources": JsonValue::Array(entries.clone()),
+            "entries": JsonValue::Array(entries),
+            "resultType": "complete"
+        })
     }
 
     /// Loads a skill bundle from a local directory containing `SKILL.md` and supporting files,
@@ -469,13 +484,31 @@ impl SkillEngine {
 
     /// Formats a `SkillRecord` for `skills/list` (summary metadata without full file bodies).
     pub fn to_mcp_summary(skill: &SkillRecord) -> JsonValue {
+        let resources: Vec<JsonValue> = skill
+            .files
+            .iter()
+            .map(|f| {
+                json!({
+                    "uri": format!("skill://{}/{}", skill.slug, f.path),
+                    "name": f.path.clone(),
+                    "mimeType": f.mime_type.clone(),
+                    "size": f.size_bytes as i64,
+                    "digest": format!("sha256:{}", f.sha256),
+                })
+            })
+            .collect();
         json!({
             "slug": skill.slug.clone(),
             "name": skill.name.clone(),
             "description": skill.description.clone(),
             "version": skill.version.clone(),
-            "uri": format!("skill://{}", skill.slug),
+            "uri": format!("skill://{}/SKILL.md", skill.slug),
             "entryUri": format!("skill://{}/SKILL.md", skill.slug),
+            "frontmatter": {
+                "name": skill.name.clone(),
+                "description": skill.description.clone(),
+            },
+            "resources": JsonValue::Array(resources),
             "manifestSha256": skill.manifest_sha256.clone(),
             "fileCount": skill.files.len() as i64,
             "totalBytes": skill.total_bytes() as i64,

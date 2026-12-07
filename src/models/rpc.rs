@@ -604,9 +604,10 @@ pub fn build_server_capabilities(
         );
     }
 
+    let resources_list_changed = list_changed && protocol_version < LATEST_MCP_PROTOCOL_VERSION;
     let mut caps = json!({
         "tools": {"listChanged": list_changed},
-        "resources": {"subscribe": false, "listChanged": list_changed},
+        "resources": {"subscribe": false, "listChanged": resources_list_changed},
         "prompts": {"listChanged": list_changed}
     });
     if protocol_version < LATEST_MCP_PROTOCOL_VERSION {

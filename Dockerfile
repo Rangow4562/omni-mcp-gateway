@@ -13,10 +13,11 @@ COPY crates/ ./crates/
 COPY skills/ ./skills/
 COPY AGENTS.md ./
 COPY src/ ./src/
-RUN cargo build --release --locked --features "os-csprng,tls-rustls,async-runtime,storage-sqlite,storage-postgres,sandbox-wasm,process-containment,transport-http,transport-grpc"
+RUN cargo build --release --locked --features "os-csprng,tls-rustls,async-runtime,storage-sqlite,storage-postgres,sandbox-wasm,process-containment,transport-http,transport-grpc,vfs,vfs-remote,vfs-fuse,vfs-virtiofs" && \
+    cargo build --release --locked -p omni-vfs-ioctl --bin omni-fs-helper
 
 FROM debian:trixie-slim AS runner
-LABEL org.opencontainers.image.version="7.0.0"
+LABEL org.opencontainers.image.version="7.1.0"
 WORKDIR /app
 
 ENV OMNI_HOST=0.0.0.0 \
@@ -31,6 +32,7 @@ RUN mkdir -p /app/data && chown -R omni:omni /app
 COPY --from=rust-builder /app/target/release/omni-gateway /usr/local/bin/omni-gateway
 COPY --from=rust-builder /app/target/release/omni /usr/local/bin/omni
 COPY --from=rust-builder /app/target/release/aifx /usr/local/bin/aifx
+COPY --from=rust-builder /app/target/release/omni-fs-helper /usr/local/bin/omni-fs-helper
 COPY --from=ui-builder /app/ui/dist ./ui/dist
 
 USER omni:omni

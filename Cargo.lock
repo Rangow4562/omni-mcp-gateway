@@ -189,11 +189,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "685a9ac4b61f4e728e1d2c6a7844609c16527aeb5e6c865915c08e619c16410f"
 
 [[package]]
+name = "omni-fusefs"
+version = "7.1.0"
+dependencies = [
+ "libc",
+ "omni-vfs",
+ "omni-vfs-ioctl",
+ "tokio",
+]
+
+[[package]]
 name = "omni-mcp"
-version = "7.0.0"
+version = "7.1.0"
 dependencies = [
  "getrandom",
+ "omni-fusefs",
  "omni-process-guard",
+ "omni-vfs",
+ "omni-vfs-ioctl",
+ "omni-virtiofs",
  "ring",
  "rusqlite",
  "rustls",
@@ -208,6 +222,32 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "omni-vfs"
+version = "7.1.0"
+dependencies = [
+ "tokio",
+]
+
+[[package]]
+name = "omni-vfs-ioctl"
+version = "7.1.0"
+dependencies = [
+ "libc",
+ "omni-vfs",
+ "tokio",
+]
+
+[[package]]
+name = "omni-virtiofs"
+version = "7.1.0"
+dependencies = [
+ "libc",
+ "omni-vfs",
+ "omni-vfs-ioctl",
+ "tokio",
 ]
 
 [[package]]

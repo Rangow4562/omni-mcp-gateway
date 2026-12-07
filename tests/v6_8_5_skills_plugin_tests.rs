@@ -478,8 +478,8 @@ fn test_5_plugin_manifest_api_group_discovery_mcp_auth_and_oidc_bind() {
         .unwrap_or("")
         .ends_with("/groups/billing/mcp"));
 
-    // GET /groups/billing/mcp returns JSON discovery metadata (NOT HTML)
-    let (g_st, g_ct, _, g_body) = ctx.handle_http("GET", "/groups/billing/mcp", &no_auth, b"");
+    // GET /groups/billing/mcp returns JSON discovery metadata (NOT HTML) when authenticated
+    let (g_st, g_ct, _, g_body) = ctx.handle_http("GET", "/groups/billing/mcp", &agent_auth, b"");
     assert_eq!(g_st, 200);
     assert!(g_ct.contains("application/json"));
     let g_json = JsonValue::parse(&String::from_utf8_lossy(&g_body)).expect("group discovery JSON");

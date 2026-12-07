@@ -1,6 +1,6 @@
 {
   "name": "@rangow2260/omni-mcp",
-  "version": "7.0.0",
+  "version": "7.1.0",
   "description": "High-performance enterprise Model Context Protocol (MCP) & Omni Code Mode gateway v7.0.0: RFC 9728 path-scoped OAuth 2.1 + EMA/ID-JAG + opt-in builtin-oauth-as, 256 KiB chunked streaming downloads + Wasm ABI v2 write path, MCP Apps (ui://omni/*), Context/Token Savings ROI telemetry, Cloud-Agnostic K8s Helm Chart, SEP-2640 Skills, Tasks GA, and Governance Studio UI.",
   "main": "bin/omni-mcp.js",
   "bin": {

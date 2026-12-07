@@ -3,9 +3,9 @@ name: omni-cli
 description: Operate OmniMCP from any terminal or CLI-first coding agent using omni, aifx, omni-gateway, or npx @rangow2260/omni-mcp for tool search, projected calls, Code Mode, skills installation, enterprise plugin packaging, Wasm registration, and migrations.
 ---
 
-# OmniMCP CLI Skill (`v7.0.0`)
+# OmniMCP CLI Skill (`v7.1.0`)
 
-Use this skill when driving OmniMCP from a shell or CLI-first coding agent. All commands work interchangeably via `omni`, `aifx`, `omni-gateway`, or pinned `npx @rangow2260/omni-mcp@7.0.0`.
+Use this skill when driving OmniMCP from a shell or CLI-first coding agent. All commands work interchangeably via `omni`, `aifx`, `omni-gateway`, or pinned `npx @rangow2260/omni-mcp@7.1.0`.
 
 > **Safety & RBAC Note**: Read-only discovery commands (`list`, `search`, `types`, `skills list`) require `Agent` role. Mutating commands (`import`, `wasm register`, `skills publish`, `migrate`) require `Admin` RBAC credentials supplied via environment variables (`OMNI_AUTH_TOKEN`, `OMNI_DATABASE_URL`) — never pass secrets in CLI arguments.
 
@@ -42,6 +42,27 @@ omni simulate --code 'async () => { ... }' --seed 42 --runs 10
 ```
 
 ## 3. Stdio MCP Server & Tool Group Isolation
+
+## 3a. Virtual Filesystem (`omni fs`, FUSE3 `omni mount`, `omni virtiofs`)
+
+```bash
+# Inspect mounted VFS tree (cross-platform: Windows, macOS, Linux)
+omni fs tree --group billing
+omni fs ls /skills --group billing
+omni fs cat skills/playbook-group-billing/SKILL.md --group billing
+omni fs xattr skills/playbook-group-billing/SKILL.md user.mcp.uri --group billing
+omni fs search "refund" --semantic --group billing
+
+# Execute a VFS tool with response projection (default policy: require-approval)
+omni fs exec tools/accounting_get_balance --args '{}' --omni-project id,balance --pretty
+
+# Export a read-only VFS snapshot directory (Windows/macOS/Linux)
+omni fs export ./omni-snapshot --group billing
+
+# Mount via Linux FUSE3 or serve to VMs via vhost-user virtio-fs (default policy: deny)
+omni mount /mnt/omni --group billing --mutation-policy require-approval
+omni virtiofs /run/omni-virtiofs.sock --group billing --mutation-policy deny
+```
 
 ```bash
 # Full gateway over stdio

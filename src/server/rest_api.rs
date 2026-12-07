@@ -264,11 +264,26 @@ impl ProductionGatewayContext {
                     p95_us,
                     p99_us,
                 );
+                let vfs_metrics = {
+                    #[cfg(feature = "vfs")]
+                    {
+                        crate::extension::vfs_bridge::global_vfs_metrics().prometheus_lines()
+                    }
+                    #[cfg(not(feature = "vfs"))]
+                    {
+                        String::from(
+                            "# HELP omni_vfs_mounts_active Active VFS mounts\n\
+                             # TYPE omni_vfs_mounts_active gauge\n\
+                             omni_vfs_mounts_active 0\n",
+                        )
+                    }
+                };
                 let full_metrics = format!(
-                    "{}{}{}",
+                    "{}{}{}{}",
                     metrics_payload,
                     self.task_manager.prometheus_lines(),
-                    crate::telemetry::global_token_savings().to_prometheus_text()
+                    crate::telemetry::global_token_savings().to_prometheus_text(),
+                    vfs_metrics,
                 );
                 (
                     200,
@@ -652,6 +667,12 @@ impl ProductionGatewayContext {
                                 "responses": {"201": {"description": "Registered client credentials"}}
                             }
                         },
+                        "/api/v1/vfs/tree": {
+                            "get": {
+                                "summary": "Inspect the read-only MCP virtual filesystem tree (`tools/`, `resources/`, `skills/`, `search`), optionally scoped by `?group=<slug>` or `?service=<name>`",
+                                "responses": {"200": {"description": "VFS tree snapshot"}}
+                            }
+                        },
                         "/healthz": {
                             "get": {
                                 "summary": "Kubernetes liveness probe",
@@ -803,6 +824,21 @@ impl ProductionGatewayContext {
                 }
             }
             "/omni/mcp" => {
+                if let Some(accept) = get_header(headers, "accept") {
+                    let lower = accept.to_ascii_lowercase();
+                    if lower.contains("text/event-stream") && !lower.contains("application/json") {
+                        return (
+                            405,
+                            "application/json".to_string(),
+                            vec![("Allow".to_string(), "POST, DELETE".to_string())],
+                            json!({
+                                "error": "Method Not Allowed: GET SSE streams are not enabled on /omni/mcp; use POST"
+                            })
+                            .to_string_compact()
+                            .into_bytes(),
+                        );
+                    }
+                }
                 let supported: Vec<JsonValue> = crate::models::SUPPORTED_MCP_PROTOCOL_VERSIONS
                     .iter()
                     .map(|v| JsonValue::from(*v))
@@ -825,6 +861,21 @@ impl ProductionGatewayContext {
                 )
             }
             _ if path.starts_with("/groups/") && path.ends_with("/mcp") => {
+                if let Some(accept) = get_header(headers, "accept") {
+                    let lower = accept.to_ascii_lowercase();
+                    if lower.contains("text/event-stream") && !lower.contains("application/json") {
+                        return (
+                            405,
+                            "application/json".to_string(),
+                            vec![("Allow".to_string(), "POST, DELETE".to_string())],
+                            json!({
+                                "error": "Method Not Allowed: GET SSE streams are not enabled on /groups/<slug>/mcp; use POST"
+                            })
+                            .to_string_compact()
+                            .into_bytes(),
+                        );
+                    }
+                }
                 let raw_slug = path
                     .strip_prefix("/groups/")
                     .and_then(|s| s.strip_suffix("/mcp"))
@@ -1364,6 +1415,200 @@ impl ProductionGatewayContext {
                     }),
                 )
             }
+            "/api/vfs/tree" | "/api/v1/vfs/tree" => {
+                let qparams = parse_query_params(query);
+                let group_slug = qparams.get("group").cloned().filter(|s| !s.is_empty());
+                let service_name = qparams.get("service").cloned().filter(|s| !s.is_empty());
+
+                let mut tool_nodes: Vec<JsonValue> = Vec::new();
+                let mut resource_nodes: Vec<JsonValue> = Vec::new();
+                if let Some(ref slug) = group_slug {
+                    let group = match self.registry.get_tool_group(slug) {
+                        Some(g) => g,
+                        None => {
+                            return self.json_response(
+                                404,
+                                json!({"error": format!("Tool group '{}' not found", slug)}),
+                            );
+                        }
+                    };
+                    let mut seen_servers = std::collections::HashSet::new();
+                    for entry in &group.entries {
+                        if let Some(srv) = self.cache.get_server_arc(&entry.server_name) {
+                            for (t_name, tool) in &srv.tools {
+                                if tool.status != crate::models::ToolStatus::Enabled {
+                                    continue;
+                                }
+                                if let Some(ref only_t) = entry.tool_name {
+                                    if only_t != t_name {
+                                        continue;
+                                    }
+                                }
+                                tool_nodes.push(json!({
+                                    "name": format!("{}_{}", entry.server_name, t_name),
+                                    "kind": "tool",
+                                    "mimeType": "text/x-shellscript",
+                                    "description": tool.description.clone()
+                                }));
+                            }
+                            if seen_servers.insert(entry.server_name.clone()) {
+                                for res in &srv.external_resources {
+                                    resource_nodes.push(json!({
+                                        "name": res.name.clone(),
+                                        "kind": "resource",
+                                        "uri": format!("ext://{}/{}", srv.name, res.uri),
+                                        "mimeType": res.mime_type.clone().unwrap_or_else(|| "application/json".to_string())
+                                    }));
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(ref srv_name) = service_name {
+                    let srv = match self.cache.get_server_arc(srv_name) {
+                        Some(s) => s,
+                        None => {
+                            return self.json_response(
+                                404,
+                                json!({"error": format!("Service '{}' not found", srv_name)}),
+                            );
+                        }
+                    };
+                    for (t_name, tool) in &srv.tools {
+                        if tool.status != crate::models::ToolStatus::Enabled {
+                            continue;
+                        }
+                        tool_nodes.push(json!({
+                            "name": t_name.clone(),
+                            "kind": "tool",
+                            "mimeType": "text/x-shellscript",
+                            "description": tool.description.clone()
+                        }));
+                    }
+                    for res in &srv.external_resources {
+                        resource_nodes.push(json!({
+                            "name": res.name.clone(),
+                            "kind": "resource",
+                            "uri": format!("ext://{}/{}", srv.name, res.uri),
+                            "mimeType": res.mime_type.clone().unwrap_or_else(|| "application/json".to_string())
+                        }));
+                    }
+                } else {
+                    for srv in self.cache.list_servers() {
+                        for (t_name, tool) in &srv.tools {
+                            if tool.status != crate::models::ToolStatus::Enabled {
+                                continue;
+                            }
+                            tool_nodes.push(json!({
+                                "name": format!("{}_{}", srv.name, t_name),
+                                "kind": "tool",
+                                "mimeType": "text/x-shellscript",
+                                "description": tool.description.clone()
+                            }));
+                        }
+                        for res in &srv.external_resources {
+                            resource_nodes.push(json!({
+                                "name": res.name.clone(),
+                                "kind": "resource",
+                                "uri": format!("ext://{}/{}", srv.name, res.uri),
+                                "mimeType": res.mime_type.clone().unwrap_or_else(|| "application/json".to_string())
+                            }));
+                        }
+                    }
+                }
+
+                let skill_scope = crate::control_plane::SkillAccessScope {
+                    group_slug: group_slug.clone(),
+                    server_scope: service_name.clone(),
+                };
+                let skill_nodes: Vec<JsonValue> = self
+                    .skills
+                    .list_skills(&skill_scope)
+                    .iter()
+                    .map(|sk| {
+                        let files: Vec<JsonValue> = sk
+                            .files
+                            .iter()
+                            .map(|f| {
+                                json!({
+                                    "name": f.path.clone(),
+                                    "kind": "resource",
+                                    "uri": format!("skill://{}/{}", sk.slug, f.path),
+                                    "mimeType": f.mime_type.clone(),
+                                    "size": f.size_bytes as i64,
+                                    "digest": format!("sha256:{}", f.sha256)
+                                })
+                            })
+                            .collect();
+                        json!({
+                            "name": sk.slug.clone(),
+                            "kind": "directory",
+                            "uri": format!("skill://{}/SKILL.md", sk.slug),
+                            "children": JsonValue::Array(files)
+                        })
+                    })
+                    .collect();
+
+                let mut root_children = Vec::new();
+                if !tool_nodes.is_empty() {
+                    root_children.push(json!({
+                        "name": "tools",
+                        "kind": "directory",
+                        "children": JsonValue::Array(tool_nodes)
+                    }));
+                }
+                if !resource_nodes.is_empty() {
+                    root_children.push(json!({
+                        "name": "resources",
+                        "kind": "directory",
+                        "children": JsonValue::Array(resource_nodes)
+                    }));
+                }
+                if !skill_nodes.is_empty() {
+                    root_children.push(json!({
+                        "name": "skills",
+                        "kind": "directory",
+                        "children": JsonValue::Array(skill_nodes)
+                    }));
+                }
+                root_children.push(json!({
+                    "name": "search",
+                    "kind": "search",
+                    "mimeType": "text/x-shellscript"
+                }));
+
+                let scope_label = group_slug
+                    .as_ref()
+                    .map(|g| format!("group:{g}"))
+                    .or_else(|| service_name.as_ref().map(|s| format!("service:{s}")))
+                    .unwrap_or_else(|| "fleet".to_string());
+                let mount_flag = group_slug
+                    .as_ref()
+                    .map(|g| format!("--group {g}"))
+                    .or_else(|| service_name.as_ref().map(|s| format!("--service {s}")))
+                    .unwrap_or_default();
+                let suffix = if mount_flag.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {mount_flag}")
+                };
+
+                self.json_response(
+                    200,
+                    json!({
+                        "scope": scope_label,
+                        "tree": {
+                            "name": "/",
+                            "kind": "directory",
+                            "children": JsonValue::Array(root_children)
+                        },
+                        "commands": {
+                            "cli_tree": format!("omni fs tree{suffix}"),
+                            "fuse3": format!("omni mount /mnt/omni{suffix}"),
+                            "virtiofs": format!("omni virtiofs /run/omni-virtiofs.sock{suffix}")
+                        }
+                    }),
+                )
+            }
             "/api/groups" | "/api/v1/groups" => {
                 let groups: Vec<JsonValue> = self
                     .registry
@@ -1388,6 +1633,9 @@ impl ProductionGatewayContext {
         path: &str,
         _headers: &HashMap<String, String>,
     ) -> (u16, String, Vec<(String, String)>, Vec<u8>) {
+        if Self::is_mcp_route(path) {
+            return (204, "text/plain".to_string(), Vec::new(), Vec::new());
+        }
         if let Some(exec_id) = path
             .strip_prefix("/api/codemode/suspended/")
             .or_else(|| path.strip_prefix("/api/v1/codemode/suspended/"))

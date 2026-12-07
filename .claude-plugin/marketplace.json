@@ -1,18 +1,18 @@
 {
   "name": "omni-mcp-marketplace",
-  "version": "7.0.0",
+  "version": "7.1.0",
   "owner": {
     "name": "Omni MCP Engineering",
     "url": "https://github.com/Rangow4562/omni-mcp-gateway"
   },
   "metadata": {
     "description": "Official OmniMCP Gateway v7.0.0 plugin marketplace offering Standard (local stdio) and Enterprise (governed remote Streamable HTTP + OIDC/RBAC + Tool Group isolation) plugins.",
-    "version": "7.0.0"
+    "version": "7.1.0"
   },
   "plugins": [
     {
       "name": "omni-mcp",
-      "version": "7.0.0",
+      "version": "7.1.0",
       "description": "Standard local/dev OmniMCP Gateway over stdio via npx @rangow2260/omni-mcp --stdio with all 4 bundled agent skills.",
       "source": ".",
       "category": "developer-tools",
@@ -20,7 +20,7 @@
     },
     {
       "name": "omni-mcp-enterprise",
-      "version": "7.0.0",
+      "version": "7.1.0",
       "description": "Enterprise governed OmniMCP plugin using remote Streamable HTTP (/omni/mcp or /groups/<slug>/mcp), Bearer/OIDC auth, Tool Group isolation, and enterprise-policy.json.",
       "source": "./plugins/enterprise",
       "category": "enterprise",

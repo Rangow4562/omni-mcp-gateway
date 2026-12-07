@@ -301,12 +301,21 @@ impl ProductionGatewayContext {
             let reg_cb = registry.clone();
             let cache_cb = cache.clone();
             let task_cb = task_manager.clone();
+            let eb_cb = event_bus.clone();
             let _ = pg_arc.start_channel_invalidation_listener(move |channel, payload| {
                 if channel == crate::storage::PostgresRegistryBackend::NOTIFY_TASK_CHANNEL {
                     task_cb.handle_remote_task_notification(payload);
                 } else {
                     reg_cb.reload_from_backend();
                     cache_cb.refresh_now();
+                    eb_cb.publish(
+                        "registry.reloaded",
+                        json!({
+                            "channel": channel,
+                            "payload": payload,
+                            "source": "postgres_notify"
+                        }),
+                    );
                 }
             });
         }

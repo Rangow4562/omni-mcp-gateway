@@ -963,11 +963,7 @@ impl OmniMCPServer {
         match self.skills.read_skill_directory(uri, &scope) {
             Ok(entries) => RPCResponse::ok(
                 request.id.clone(),
-                json!({
-                    "uri": uri,
-                    "entries": JsonValue::Array(entries),
-                    "resultType": "complete"
-                }),
+                SkillEngine::directory_read_mcp_result(uri, entries),
             ),
             Err(e) => RPCResponse::err(request.id.clone(), RPCError::new(INVALID_PARAMS, e)),
         }

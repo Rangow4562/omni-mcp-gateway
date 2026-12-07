@@ -1,0 +1,14 @@
+[package]
+name = "omni-fusefs"
+version = "7.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Linux FUSE3 adapter for OmniMCP virtual filesystems"
+
+[dependencies]
+omni-vfs = { path = "../omni-vfs" }
+omni-vfs-ioctl = { path = "../omni-vfs-ioctl" }
+tokio = { version = "1", features = ["sync", "time"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"

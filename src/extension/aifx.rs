@@ -391,6 +391,44 @@ pub fn run_aifx_cli(args: &[String]) -> i32 {
         return exit_code;
     }
 
+    // Dispatch in-process VFS commands via `get_gateway_context()` (never `AifxCLI::new()`).
+    match args[1].as_str() {
+        "fs" => {
+            #[cfg(feature = "vfs")]
+            {
+                return crate::extension::vfs_cli::run_vfs_fs(&args[2..]);
+            }
+            #[cfg(not(feature = "vfs"))]
+            {
+                eprintln!("[!] `omni fs` requires building with `--features vfs`.");
+                return 1;
+            }
+        }
+        "mount" => {
+            #[cfg(feature = "vfs")]
+            {
+                return crate::extension::vfs_cli::run_vfs_mount(&args[2..]);
+            }
+            #[cfg(not(feature = "vfs"))]
+            {
+                eprintln!("[!] `omni mount` requires building with `--features vfs-fuse`.");
+                return 1;
+            }
+        }
+        "virtiofs" => {
+            #[cfg(feature = "vfs")]
+            {
+                return crate::extension::vfs_cli::run_vfs_virtiofs(&args[2..]);
+            }
+            #[cfg(not(feature = "vfs"))]
+            {
+                eprintln!("[!] `omni virtiofs` requires building with `--features vfs-virtiofs`.");
+                return 1;
+            }
+        }
+        _ => {}
+    }
+
     let cli = AifxCLI::new(None, None);
     let subcmd = args[1].as_str();
 
@@ -2024,6 +2062,39 @@ fn parse_plugin_export_args(
 fn try_dispatch_offline_cli(args: &[String]) -> Option<i32> {
     let subcmd = args.get(1).map(|s| s.as_str()).unwrap_or("");
     let action = args.get(2).map(|s| s.as_str()).unwrap_or("");
+
+    if subcmd == "__vfs-helper" {
+        #[cfg(feature = "vfs")]
+        {
+            return Some(crate::extension::vfs_cli::run_vfs_helper(&args[2..]));
+        }
+        #[cfg(not(feature = "vfs"))]
+        {
+            eprintln!("[!] `__vfs-helper` requires building with `--features vfs`.");
+            return Some(1);
+        }
+    }
+
+    // Remote `--url` VFS commands run purely against the remote MCP endpoint with zero DB/WAL init.
+    if matches!(subcmd, "fs" | "mount" | "virtiofs")
+        && (args.iter().any(|a| a == "--url" || a.starts_with("--url="))
+            || (subcmd == "fs" && matches!(action, "" | "help" | "--help" | "-h")))
+    {
+        #[cfg(feature = "vfs")]
+        {
+            return Some(match subcmd {
+                "fs" => crate::extension::vfs_cli::run_vfs_fs(&args[2..]),
+                "mount" => crate::extension::vfs_cli::run_vfs_mount(&args[2..]),
+                "virtiofs" => crate::extension::vfs_cli::run_vfs_virtiofs(&args[2..]),
+                _ => 1,
+            });
+        }
+        #[cfg(not(feature = "vfs"))]
+        {
+            eprintln!("[!] `omni {subcmd}` requires building with `--features vfs`.");
+            return Some(1);
+        }
+    }
 
     if subcmd == "skills" && action == "install" {
         let mut agent = "universal".to_string();

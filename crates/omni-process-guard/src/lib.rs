@@ -1,7 +1,9 @@
 #![allow(unsafe_code)]
 //! Isolated OS process-tree containment for `omni-mcp`.
 //!
-//! This is the ONLY crate in the workspace permitted to use `unsafe` FFI:
+//! Together with the Linux-only kernel VFS adapters (`omni-vfs-ioctl`, `omni-fusefs`,
+//! `omni-virtiofs`), this is one of the isolated FFI crates in the workspace; root
+//! `omni-mcp` and `omni-vfs` strictly enforce `#![forbid(unsafe_code)]`.
 //! - On Windows: creates a Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
 //!   and assigns the spawned child process to it via `windows-sys`.
 //! - On Unix: tracks the child's process group ID (`pgid`) and terminates the entire

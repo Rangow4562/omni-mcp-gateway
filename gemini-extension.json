@@ -1,7 +1,7 @@
 {
   "name": "omni-mcp",
-  "version": "7.0.0",
-  "description": "OmniMCP Gateway v7.0.0 — Universal enterprise MCP proxy, OAuth 2.1/EMA, MCP Apps, Code Mode sandbox, SEP-2640 Skills, Tasks GA, and Merkle audit trail.",
+  "version": "7.1.0",
+  "description": "OmniMCP Gateway v7.0.0 â€” Universal enterprise MCP proxy, OAuth 2.1/EMA, MCP Apps, Code Mode sandbox, SEP-2640 Skills, Tasks GA, and Merkle audit trail.",
   "contextFileName": "AGENTS.md",
   "mcpServers": {
     "omni-mcp": {

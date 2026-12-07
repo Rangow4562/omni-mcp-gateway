@@ -20,6 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub const MAX_PAGINATION_PAGES: usize = 50;
+pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
 pub type MockHttpHandler = Box<
     dyn Fn(&str, &[u8], &BTreeMap<String, String>) -> (u16, BTreeMap<String, String>, Vec<u8>)
@@ -187,7 +188,10 @@ pub struct HttpUpstreamSession {
     pub secrets_dir: PathBuf,
     pub call_timeout_ms: u64,
     pub allow_loopback: bool,
+    pub max_response_bytes: usize,
+    pub reinit_on_404: bool,
     session_id: Mutex<Option<String>>,
+    negotiated_protocol_version: Mutex<Option<String>>,
     last_event_id: Mutex<Option<String>>,
     last_initialize: Mutex<Option<f64>>,
     retry_ms: Mutex<Option<u64>>,
@@ -219,7 +223,10 @@ impl HttpUpstreamSession {
             secrets_dir,
             call_timeout_ms,
             allow_loopback,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            reinit_on_404: true,
             session_id: Mutex::new(None),
+            negotiated_protocol_version: Mutex::new(None),
             last_event_id: Mutex::new(None),
             last_initialize: Mutex::new(None),
             retry_ms: Mutex::new(None),
@@ -281,6 +288,27 @@ impl HttpUpstreamSession {
         *self.last_initialize.lock().unwrap()
     }
 
+    pub fn with_max_response_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_response_bytes = max_bytes;
+        self
+    }
+
+    pub fn with_reinit_on_404(mut self, reinit: bool) -> Self {
+        self.reinit_on_404 = reinit;
+        self
+    }
+
+    /// Terminates the upstream Streamable HTTP MCP session via `HTTP DELETE`.
+    pub fn close_session(&self) -> Result<(), String> {
+        let has_sid = self.session_id.lock().unwrap().is_some();
+        if has_sid {
+            let _ = self.send_raw_http_method("DELETE", b"");
+            *self.session_id.lock().unwrap() = None;
+        }
+        *self.last_initialize.lock().unwrap() = None;
+        Ok(())
+    }
+
     pub fn get_session_id(&self) -> Option<String> {
         self.session_id.lock().unwrap().clone()
     }
@@ -288,6 +316,15 @@ impl HttpUpstreamSession {
     #[allow(clippy::type_complexity)]
     fn send_raw_http(
         &self,
+        body: &[u8],
+    ) -> Result<(u16, BTreeMap<String, String>, Vec<u8>), String> {
+        self.send_raw_http_method("POST", body)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn send_raw_http_method(
+        &self,
+        http_method: &str,
         body: &[u8],
     ) -> Result<(u16, BTreeMap<String, String>, Vec<u8>), String> {
         let (pinned_addr, host_header, path) =
@@ -306,6 +343,18 @@ impl HttpUpstreamSession {
                 .load_fresh_access_token(&self.server_name, self.allow_loopback)
                 .ok()
         };
+
+        // HTTPS Bearer-Token Guard: never transmit Bearer credentials over plaintext HTTP
+        // to non-loopback hosts.
+        if bearer_val.is_some()
+            && !self.url.starts_with("https://")
+            && !pinned_addr.ip().is_loopback()
+        {
+            return Err(
+                "Security Guard: refusing to send Bearer token over unencrypted http:// to non-loopback host"
+                    .to_string(),
+            );
+        }
 
         // Resolve headers
         let mut resolved_headers = Vec::new();
@@ -347,6 +396,13 @@ impl HttpUpstreamSession {
 
         if let Some(mock_resp) = invoke_mock_http(&self.url, &path, &req_headers_map, body) {
             let (status_code, headers_map, resp_body) = mock_resp;
+            if resp_body.len() > self.max_response_bytes {
+                return Err(format!(
+                    "Upstream response size {} exceeds max_response_bytes ({})",
+                    resp_body.len(),
+                    self.max_response_bytes
+                ));
+            }
             let sid = headers_map
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case("mcp-session-id"))
@@ -377,12 +433,17 @@ impl HttpUpstreamSession {
             .map_err(|e| format!("Failed to set write timeout: {}", e))?;
 
         let mut req_header = format!(
-            "POST {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\nUser-Agent: omni-mcp/{}\r\nConnection: close\r\n",
+            "{} {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\nUser-Agent: omni-mcp/{}\r\nConnection: close\r\n",
+            http_method,
             path,
             host_header,
             body.len(),
             env!("CARGO_PKG_VERSION")
         );
+
+        if let Some(ref proto) = *self.negotiated_protocol_version.lock().unwrap() {
+            req_header.push_str(&format!("Mcp-Protocol-Version: {}\r\n", proto));
+        }
 
         if let Some(ref tok) = bearer_val {
             req_header.push_str(&format!("Authorization: Bearer {}\r\n", tok));
@@ -529,14 +590,27 @@ impl HttpUpstreamSession {
 
         let mut resp_body = Vec::new();
         if let Some(len) = content_length {
+            if len > self.max_response_bytes {
+                return Err(format!(
+                    "Upstream Content-Length {} exceeds max_response_bytes ({})",
+                    len, self.max_response_bytes
+                ));
+            }
             resp_body.resize(len, 0);
             reader
                 .read_exact(&mut resp_body)
                 .map_err(|e| format!("Failed to read HTTP response body: {}", e))?;
         } else if is_chunked {
-            resp_body = read_chunked_body(&mut reader)?;
+            resp_body = read_chunked_body(&mut reader, self.max_response_bytes)?;
         } else {
-            let _ = reader.read_to_end(&mut resp_body);
+            let cap = (self.max_response_bytes as u64).saturating_add(1);
+            let _ = reader.take(cap).read_to_end(&mut resp_body);
+            if resp_body.len() > self.max_response_bytes {
+                return Err(format!(
+                    "Upstream response exceeded max_response_bytes ({})",
+                    self.max_response_bytes
+                ));
+            }
         }
 
         Ok((status_code, headers_map, resp_body))
@@ -674,36 +748,57 @@ impl HttpUpstreamSession {
     }
 
     pub fn initialize(&self) -> Result<(), String> {
-        let init_req = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2025-11-25",
-                "capabilities": {},
-                "clientInfo": {
-                    "name": "omni-mcp",
-                    "version": env!("CARGO_PKG_VERSION")
+        let mut last_err = String::new();
+        let mut negotiated: Option<String> = None;
+        for candidate_version in [crate::models::LATEST_MCP_PROTOCOL_VERSION, "2025-11-25"] {
+            let init_req = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": candidate_version,
+                    "capabilities": {},
+                    "clientInfo": {
+                        "name": "omni-mcp",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
                 }
+            });
+
+            let body = init_req.to_string_compact().into_bytes();
+            let (status, headers, resp_bytes) = self.send_raw_http(&body)?;
+
+            if status != 200 {
+                last_err = format!(
+                    "Upstream initialize returned HTTP {}: {}",
+                    status,
+                    String::from_utf8_lossy(&resp_bytes)
+                );
+                continue;
             }
-        });
 
-        let body = init_req.to_string_compact().into_bytes();
-        let (status, headers, resp_bytes) = self.send_raw_http(&body)?;
+            let parsed = self.decode_response_json(&headers, &resp_bytes, Some(1))?;
 
-        if status != 200 {
-            return Err(format!(
-                "Upstream initialize returned HTTP {}: {}",
-                status,
-                String::from_utf8_lossy(&resp_bytes)
-            ));
+            if let Some(err) = parsed.get("error") {
+                last_err = format!("Initialize error: {}", err.to_string_compact());
+                continue;
+            }
+
+            let pv = parsed
+                .get("result")
+                .and_then(|r| r.get("protocolVersion"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(candidate_version)
+                .to_string();
+            negotiated = Some(pv);
+            break;
         }
 
-        let parsed = self.decode_response_json(&headers, &resp_bytes, Some(1))?;
-
-        if let Some(err) = parsed.get("error") {
-            return Err(format!("Initialize error: {}", err.to_string_compact()));
-        }
+        let negotiated_pv = match negotiated {
+            Some(pv) => pv,
+            None => return Err(last_err),
+        };
+        *self.negotiated_protocol_version.lock().unwrap() = Some(negotiated_pv);
 
         // Send notifications/initialized
         let notify = json!({
@@ -717,6 +812,15 @@ impl HttpUpstreamSession {
     }
 
     pub fn call_rpc(&self, method: &str, params: JsonValue) -> Result<JsonValue, String> {
+        self.call_rpc_with_reinit(method, params, self.reinit_on_404)
+    }
+
+    pub fn call_rpc_with_reinit(
+        &self,
+        method: &str,
+        params: JsonValue,
+        allow_reinit_on_404: bool,
+    ) -> Result<JsonValue, String> {
         if self.last_initialize.lock().unwrap().is_none() {
             self.initialize()?;
         }
@@ -749,9 +853,9 @@ impl HttpUpstreamSession {
             }
         }
 
-        // Transparent session-expiry recovery:
-        // If HTTP 404 in Stateful mode, re-initialize once to get a fresh session ID and retry
-        if status == 404 && self.session_mode == SessionMode::Stateful {
+        // Transparent session-expiry recovery (disabled for non-idempotent `tools/call`):
+        // If HTTP 404 in Stateful mode and `allow_reinit_on_404`, re-initialize once and retry.
+        if status == 404 && self.session_mode == SessionMode::Stateful && allow_reinit_on_404 {
             *self.session_id.lock().unwrap() = None;
             self.initialize()?;
             let retry = self.send_raw_http(&body)?;
@@ -839,13 +943,152 @@ impl HttpUpstreamSession {
     }
 
     pub fn call_tool(&self, tool_name: &str, arguments: &JsonValue) -> Result<JsonValue, String> {
-        self.call_rpc(
+        self.call_rpc_with_reinit(
             "tools/call",
             json!({
                 "name": tool_name,
                 "arguments": arguments.clone()
             }),
+            self.reinit_on_404,
         )
+    }
+
+    /// Invokes `tools/call` with `reinit_on_404 = false` (used by VFS remote backends so
+    /// non-idempotent tool calls are never silently retried on HTTP 404).
+    pub fn call_tool_no_reinit(
+        &self,
+        tool_name: &str,
+        arguments: &JsonValue,
+    ) -> Result<JsonValue, String> {
+        self.call_rpc_with_reinit(
+            "tools/call",
+            json!({
+                "name": tool_name,
+                "arguments": arguments.clone()
+            }),
+            false,
+        )
+    }
+
+    /// Paginated raw `tools/list` for VFS catalog discovery.
+    pub fn fetch_raw_tools(&self) -> Result<Vec<JsonValue>, String> {
+        let mut out = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..MAX_PAGINATION_PAGES {
+            let mut params = JsonValue::object();
+            if let Some(ref cur) = cursor {
+                params.insert("cursor", cur.clone());
+            }
+            let result = self.call_rpc("tools/list", params)?;
+            if let Some(arr) = result.get("tools").and_then(|t| t.as_array()) {
+                out.extend(arr.iter().cloned());
+            }
+            cursor = result
+                .get("nextCursor")
+                .and_then(|c| c.as_str())
+                .filter(|c| !c.is_empty())
+                .map(|c| c.to_string());
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Paginated raw `resources/list` for VFS catalog discovery.
+    pub fn fetch_raw_resources(&self) -> Result<Vec<JsonValue>, String> {
+        let mut out = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..MAX_PAGINATION_PAGES {
+            let mut params = JsonValue::object();
+            if let Some(ref cur) = cursor {
+                params.insert("cursor", cur.clone());
+            }
+            let result = match self.call_rpc("resources/list", params) {
+                Ok(r) => r,
+                Err(e) if e.contains("-32601") || e.contains("Method not found") => {
+                    return Ok(Vec::new());
+                }
+                Err(e) => return Err(e),
+            };
+            if let Some(arr) = result.get("resources").and_then(|r| r.as_array()) {
+                out.extend(arr.iter().cloned());
+            }
+            cursor = result
+                .get("nextCursor")
+                .and_then(|c| c.as_str())
+                .filter(|c| !c.is_empty())
+                .map(|c| c.to_string());
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Paginated `skills/list` (SEP-2640) for VFS catalog discovery.
+    pub fn fetch_skills(&self) -> Result<Vec<JsonValue>, String> {
+        let mut out = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..MAX_PAGINATION_PAGES {
+            let mut params = JsonValue::object();
+            if let Some(ref cur) = cursor {
+                params.insert("cursor", cur.clone());
+            }
+            let result = match self.call_rpc("skills/list", params) {
+                Ok(r) => r,
+                Err(e) if e.contains("-32601") || e.contains("Method not found") => {
+                    return Ok(Vec::new());
+                }
+                Err(e) => return Err(e),
+            };
+            if let Some(arr) = result.get("skills").and_then(|s| s.as_array()) {
+                out.extend(arr.iter().cloned());
+            }
+            cursor = result
+                .get("nextCursor")
+                .and_then(|c| c.as_str())
+                .filter(|c| !c.is_empty())
+                .map(|c| c.to_string());
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Paginated `resources/directory/read` returning entries from `resources` or `entries`.
+    pub fn read_resource_directory(&self, uri: &str) -> Result<Vec<JsonValue>, String> {
+        let mut out = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..MAX_PAGINATION_PAGES {
+            let mut params = json!({ "uri": uri });
+            if let Some(ref cur) = cursor {
+                params.insert("cursor", cur.clone());
+            }
+            let result = self.call_rpc("resources/directory/read", params)?;
+            if let Some(arr) = result
+                .get("resources")
+                .or_else(|| result.get("entries"))
+                .and_then(|v| v.as_array())
+            {
+                out.extend(arr.iter().cloned());
+            }
+            cursor = result
+                .get("nextCursor")
+                .and_then(|c| c.as_str())
+                .filter(|c| !c.is_empty())
+                .map(|c| c.to_string());
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Invokes `resources/read` for a single URI.
+    pub fn read_resource(&self, uri: &str) -> Result<JsonValue, String> {
+        self.call_rpc("resources/read", json!({ "uri": uri }))
     }
 
     pub fn fetch_resources(&self) -> Result<Vec<ExternalResourceRecord>, String> {
@@ -914,7 +1157,10 @@ impl HttpUpstreamSession {
     }
 }
 
-fn read_chunked_body<R: Read>(reader: &mut BufReader<R>) -> Result<Vec<u8>, String> {
+fn read_chunked_body<R: Read>(
+    reader: &mut BufReader<R>,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     loop {
         let mut size_line = String::new();
@@ -932,6 +1178,12 @@ fn read_chunked_body<R: Read>(reader: &mut BufReader<R>) -> Result<Vec<u8>, Stri
             .map_err(|e| format!("Invalid chunk size '{}': {}", hex_part, e))?;
         if chunk_size == 0 {
             break;
+        }
+        if out.len().saturating_add(chunk_size) > max_bytes {
+            return Err(format!(
+                "Upstream chunked response exceeds max_response_bytes ({})",
+                max_bytes
+            ));
         }
         let mut buf = vec![0u8; chunk_size];
         reader

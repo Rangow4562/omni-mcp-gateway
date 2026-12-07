@@ -165,7 +165,7 @@ npx -y @rangow2260/omni-mcp aifx mcp simulate --code "const res = await codemode
 
 ### 2. Native Pre-Built Binaries by Operating System
 
-All binaries (plus `omni-*`, `aifx-*`, `omni-mcp-skills-and-plugins-v7.0.0.{tar.gz,zip}`, Cargo SBOMs, and `SHA256SUMS`) are published on the [v7.0.0 GitHub Release](https://github.com/Rangow4562/omni-mcp-gateway/releases/tag/v7.0.0):
+All binaries (plus `omni-*`, `aifx-*`, `omni-fs-helper-*`, `omni-mcp-skills-and-plugins-v7.1.0.{tar.gz,zip}`, Cargo SBOMs, and `SHA256SUMS`) are published on the [v7.1.0 GitHub Release](https://github.com/Rangow4562/omni-mcp-gateway/releases/tag/v7.1.0):
 
 | Operating System | Architecture | Target Triple | Release Binary Asset |
 | :--- | :--- | :--- | :--- |
@@ -179,41 +179,41 @@ All binaries (plus `omni-*`, `aifx-*`, `omni-mcp-skills-and-plugins-v7.0.0.{tar.
 #### 🍎 macOS (Apple Silicon & Intel)
 ```bash
 # Apple Silicon (ARM64)
-curl -fL https://github.com/Rangow4562/omni-mcp-gateway/releases/download/v7.0.0/omni-gateway-darwin-arm64 -o omni-gateway
+curl -fL https://github.com/Rangow4562/omni-mcp-gateway/releases/download/v7.1.0/omni-gateway-darwin-arm64 -o omni-gateway
 chmod +x omni-gateway && ./omni-gateway --stdio
 
 # Intel (x64)
-curl -fL https://github.com/Rangow4562/omni-mcp-gateway/releases/download/v7.0.0/omni-gateway-darwin-x64 -o omni-gateway
+curl -fL https://github.com/Rangow4562/omni-mcp-gateway/releases/download/v7.1.0/omni-gateway-darwin-x64 -o omni-gateway
 chmod +x omni-gateway && ./omni-gateway --stdio
 ```
 
 #### 🐧 Linux (`x86_64` & ARM64)
 ```bash
 # Linux x64
-curl -fL https://github.com/Rangow4562/omni-mcp-gateway/releases/download/v7.0.0/omni-gateway-linux-x64 -o omni-gateway
+curl -fL https://github.com/Rangow4562/omni-mcp-gateway/releases/download/v7.1.0/omni-gateway-linux-x64 -o omni-gateway
 chmod +x omni-gateway && ./omni-gateway --stdio
 
 # Linux ARM64
-curl -fL https://github.com/Rangow4562/omni-mcp-gateway/releases/download/v7.0.0/omni-gateway-linux-arm64 -o omni-gateway
+curl -fL https://github.com/Rangow4562/omni-mcp-gateway/releases/download/v7.1.0/omni-gateway-linux-arm64 -o omni-gateway
 chmod +x omni-gateway && ./omni-gateway --stdio
 ```
 
 #### 🪟 Windows (PowerShell — x64 & ARM64)
 ```powershell
 # Windows x64
-Invoke-WebRequest -Uri "https://github.com/Rangow4562/omni-mcp-gateway/releases/download/v7.0.0/omni-gateway-win32-x64.exe" -OutFile "omni-gateway.exe"
+Invoke-WebRequest -Uri "https://github.com/Rangow4562/omni-mcp-gateway/releases/download/v7.1.0/omni-gateway-win32-x64.exe" -OutFile "omni-gateway.exe"
 .\omni-gateway.exe --stdio
 
 # Windows ARM64
-Invoke-WebRequest -Uri "https://github.com/Rangow4562/omni-mcp-gateway/releases/download/v7.0.0/omni-gateway-win32-arm64.exe" -OutFile "omni-gateway.exe"
+Invoke-WebRequest -Uri "https://github.com/Rangow4562/omni-mcp-gateway/releases/download/v7.1.0/omni-gateway-win32-arm64.exe" -OutFile "omni-gateway.exe"
 .\omni-gateway.exe --stdio
 ```
 
 #### 🐳 Docker & Build from Source
 ```bash
-# Docker (production container with UI & full v7.0.0 feature set)
-docker build -t omni-mcp:v7.0.0 .
-docker run --rm -e OMNI_AUTH_SECRET="your-secret" -p 8080:8080 omni-mcp:v7.0.0
+# Docker (production container with UI & full v7.1.0 feature set)
+docker build -t omni-mcp:v7.1.0 .
+docker run --rm -e OMNI_AUTH_SECRET="your-secret" -p 8080:8080 omni-mcp:v7.1.0
 
 # Build from source (Any OS with Rust 1.75+)
 cargo build --release --locked --features "os-csprng,tls-rustls,async-runtime,storage-sqlite,storage-postgres,sandbox-wasm,process-containment,transport-http,transport-grpc"
@@ -452,7 +452,8 @@ All gateway, discovery, and Code Mode error states map to compiler-checked const
   - `POST /oauth/register` (Dynamic Client Registration, requires `builtin-oauth-as` + `OMNI_OAUTH_AS_ALLOW_DCR=true`)
 - **OpenAPI `3.1.0` Schema & Live SSE**: `GET /openapi.json`, `GET /api/v1/events`
 - **Canonical `/api/v1/*` Control Plane, Skills, Tasks, Files, Wasm & Telemetry APIs**:
-  - **`Agent` role**: `/api/v1/servers`, `/api/v1/stats`, `/api/v1/codemode/eval`, `/api/v1/skills` (GET), `/api/v1/plugin/manifest` (GET), `/api/v1/files/upload/{upload_id}` (PUT/POST), `/api/v1/files/download/{file_id}` (GET 256 KiB chunked streaming)
+  - **`Agent` role**: `/api/v1/servers`, `/api/v1/stats`, `/api/v1/vfs/tree`, `/api/v1/codemode/eval`, `/api/v1/skills` (GET), `/api/v1/plugin/manifest` (GET), `/api/v1/files/upload/{upload_id}` (PUT/POST), `/api/v1/files/download/{file_id}` (GET 256 KiB chunked streaming)
+- **Virtual Filesystem CLI & Linux Mounts (`v7.1.0`)**: `omni fs {tree, ls, cat, xattr, search, exec, export}` (cross-platform), `omni mount <dir>` (Linux FUSE3, default `require-approval`), `omni virtiofs <sock>` (Linux vhost-user `virtio-fs`, default `deny`), `OMNI_VFS_*` config knobs, and Prometheus `omni_vfs_*` metrics on `/metrics`.
   - **`Operator` role**: `/api/v1/telemetry/token-savings`, `/api/v1/tasks` (GET), `/api/v1/traces`, `/api/v1/audit`, `/api/v1/audit/verify`, `/api/v1/oauth/authorize/{server}`, `/api/v1/oauth/callback`
   - **`Approver` role**: `/api/v1/codemode/suspended`, `/api/v1/codemode/resume`, `/api/v1/diffs/approve`
   - **`Admin` role**: `/api/v1/skills` (POST/DELETE), `/api/v1/wasm-tools` (GET/POST), `/api/v1/tools/toggle_status`, `/api/v1/servers/toggle_status`, `/api/v1/tools/rollback`, `/api/v1/crawler/trigger`
@@ -616,4 +617,4 @@ See [`examples/mcp-configs/python_harness_agent.py`](examples/mcp-configs/python
 
 ## License
 
-Licensed under the Apache License, Version 2.0 ([LICENSE](LICENSE)). See [CHANGELOG.md](CHANGELOG.md) and [docs/RELEASE_v7.0.0.md](docs/RELEASE_v7.0.0.md) for release notes.
+Licensed under the Apache License, Version 2.0 ([LICENSE](LICENSE)). See [CHANGELOG.md](CHANGELOG.md) and [docs/RELEASE_v7.1.0.md](docs/RELEASE_v7.1.0.md) for release notes.

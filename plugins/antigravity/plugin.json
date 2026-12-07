@@ -1,7 +1,7 @@
 {
   "name": "omni-mcp",
   "displayName": "Omni MCP Gateway",
-  "version": "7.0.0",
+  "version": "7.1.0",
   "description": "High-performance pure-Rust enterprise Model Context Protocol (MCP) & Omni Code Mode Gateway v7.0.0: progressive discovery, OAuth 2.1/EMA, MCP Apps, Code Mode sandbox, SEP-2640 Skills, HA Tasks GA, Governance Elicitation, and SHA-256 Merkle audit trail.",
   "suggestedPrompts": [
     "Discover available MCP microservices and tools using Omni MCP",

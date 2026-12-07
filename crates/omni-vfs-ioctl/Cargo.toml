@@ -1,0 +1,17 @@
+[package]
+name = "omni-vfs-ioctl"
+version = "7.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Linux ioctl tool-invocation bridge and standalone omni-fs-helper binary for OmniMCP VFS"
+
+[dependencies]
+omni-vfs = { path = "../omni-vfs" }
+tokio = { version = "1", features = ["sync", "time"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[[bin]]
+name = "omni-fs-helper"
+path = "src/bin/omni_fs_helper.rs"

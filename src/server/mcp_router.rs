@@ -9,7 +9,37 @@ use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::sync::atomic::Ordering;
 
+/// HTTP response tuple `(status_code, content_type, extra_headers, body_bytes)`.
+pub type HttpResponseTuple = (u16, String, Vec<(String, String)>, Vec<u8>);
+
 impl ProductionGatewayContext {
+    /// Returns `true` when `path` is one of the 3 Streamable HTTP MCP endpoints:
+    /// `/omni/mcp`, `/groups/<slug>/mcp`, or `/<service>/mcp`.
+    pub(crate) fn is_mcp_route(path: &str) -> bool {
+        path == "/omni/mcp"
+            || (path.starts_with("/groups/") && path.ends_with("/mcp"))
+            || (path.ends_with("/mcp") && path.split('/').filter(|p| !p.is_empty()).count() == 2)
+    }
+
+    /// Enforces `OMNI_REQUIRE_MCP_AUTH` across `GET`, `POST`, and `DELETE` on all 3 MCP
+    /// endpoints (`/omni/mcp`, `/groups/<slug>/mcp`, `/<service>/mcp`).
+    pub fn enforce_mcp_route_auth(
+        &self,
+        path: &str,
+        headers: &HashMap<String, String>,
+    ) -> Result<Option<super::auth::AuthPrincipal>, HttpResponseTuple> {
+        let principal = self.authenticate(headers).ok();
+        if Self::is_mcp_route(path) && self.config.require_mcp_auth {
+            match &principal {
+                Some(p) if p.role.can_satisfy(AuthRole::Agent) => Ok(principal),
+                Some(_) => Err(self.forbidden_response(path, AuthRole::Agent)),
+                None => Err(self.unauthorized_response(path)),
+            }
+        } else {
+            Ok(principal)
+        }
+    }
+
     /// Dispatches an HTTP request and returns `(status_code, content_type, extra_headers, body_bytes)`.
     pub fn handle_http(
         &self,
@@ -125,6 +155,8 @@ impl ProductionGatewayContext {
                 | "/api/v1/servers"
                 | "/api/groups"
                 | "/api/v1/groups"
+                | "/api/vfs/tree"
+                | "/api/v1/vfs/tree"
                 | "/api/plugin/manifest"
                 | "/api/codemode/types"
                 | "/api/codemode/speculative_types"
@@ -149,6 +181,16 @@ impl ProductionGatewayContext {
 
         if method.eq_ignore_ascii_case("OPTIONS") {
             return (200, "text/plain".to_string(), Vec::new(), Vec::new());
+        }
+
+        if Self::is_mcp_route(path)
+            && (method.eq_ignore_ascii_case("GET")
+                || method.eq_ignore_ascii_case("POST")
+                || method.eq_ignore_ascii_case("DELETE"))
+        {
+            if let Err(resp) = self.enforce_mcp_route_auth(path, headers) {
+                return resp;
+            }
         }
 
         if method.eq_ignore_ascii_case("GET") {
@@ -226,19 +268,10 @@ impl ProductionGatewayContext {
 
         // A12: Derive actor and rate-limiting key from authenticated principal identity
         // rather than trusting client-supplied headers (e.g. X-Caller-Actor)
-        let principal = self.authenticate(headers).ok();
-
-        // v6.8.5 Enterprise MCP Auth enforcement (`OMNI_REQUIRE_MCP_AUTH`, defaults to true on non-loopback)
-        let is_mcp_post_route = path == "/omni/mcp"
-            || (path.starts_with("/groups/") && path.ends_with("/mcp"))
-            || (path.ends_with("/mcp") && path.split('/').filter(|p| !p.is_empty()).count() == 2);
-        if is_mcp_post_route && self.config.require_mcp_auth {
-            match &principal {
-                Some(p) if p.role.can_satisfy(AuthRole::Agent) => {}
-                Some(_) => return self.forbidden_response(path, AuthRole::Agent),
-                None => return self.unauthorized_response(path),
-            }
-        }
+        let principal = match self.enforce_mcp_route_auth(path, headers) {
+            Ok(p) => p,
+            Err(resp) => return resp,
+        };
 
         let (actor, rate_key) = if let Some(ref p) = principal {
             (p.id.clone(), format!("{}:{}", p.id, p.role.as_str()))
@@ -533,6 +566,39 @@ impl ProductionGatewayContext {
 
                 match RPCBatchOrSingle::from_json(&json_val) {
                     Ok(batch_or_single) => {
+                        let incoming_sid =
+                            get_header(headers, "mcp-session-id").map(|s| s.to_string());
+                        let session_id = if req_method == Some("initialize") {
+                            Some(incoming_sid.unwrap_or_else(|| {
+                                format!("omni-srv-{}", crate::models::generate_ulid())
+                            }))
+                        } else {
+                            incoming_sid
+                        };
+                        let mut resp_headers = Vec::new();
+                        if let Some(sid) = session_id {
+                            resp_headers.push(("Mcp-Session-Id".to_string(), sid));
+                        }
+                        if let Some(rm) = req_method {
+                            resp_headers.push(("Mcp-Method".to_string(), rm.to_string()));
+                        }
+                        if let Some(rn) = req_name {
+                            resp_headers.push(("Mcp-Name".to_string(), rn.to_string()));
+                        }
+                        let is_notification = matches!(
+                            &batch_or_single,
+                            RPCBatchOrSingle::Single(req)
+                                if req.method.starts_with("notifications/")
+                                    && (json_val.get("id").is_none() || req.id.is_null())
+                        );
+                        if is_notification {
+                            return (
+                                202,
+                                "application/json".to_string(),
+                                resp_headers,
+                                Vec::new(),
+                            );
+                        }
                         let resp_json = self.gateway.handle_batch_or_single_with_trace(
                             &service_name,
                             batch_or_single,
@@ -540,13 +606,6 @@ impl ProductionGatewayContext {
                             Some(token),
                             traceparent,
                         );
-                        let mut resp_headers = Vec::new();
-                        if let Some(rm) = req_method {
-                            resp_headers.push(("Mcp-Method".to_string(), rm.to_string()));
-                        }
-                        if let Some(rn) = req_name {
-                            resp_headers.push(("Mcp-Name".to_string(), rn.to_string()));
-                        }
                         return self.json_response_with_headers(200, resp_json, resp_headers);
                     }
                     Err(e) => {
@@ -699,16 +758,41 @@ impl ProductionGatewayContext {
 
             match RPCBatchOrSingle::from_json(&json_val) {
                 Ok(batch_or_single) => {
-                    let resp_json =
-                        self.omni_mcp
-                            .handle_batch_or_single(batch_or_single, actor, Some(token));
+                    let incoming_sid = get_header(headers, "mcp-session-id").map(|s| s.to_string());
+                    let session_id = if req_method == Some("initialize") {
+                        Some(incoming_sid.unwrap_or_else(|| {
+                            format!("omni-mcp-{}", crate::models::generate_ulid())
+                        }))
+                    } else {
+                        incoming_sid
+                    };
                     let mut resp_headers = Vec::new();
+                    if let Some(sid) = session_id {
+                        resp_headers.push(("Mcp-Session-Id".to_string(), sid));
+                    }
                     if let Some(rm) = req_method {
                         resp_headers.push(("Mcp-Method".to_string(), rm.to_string()));
                     }
                     if let Some(rn) = req_name {
                         resp_headers.push(("Mcp-Name".to_string(), rn.to_string()));
                     }
+                    let is_notification = matches!(
+                        &batch_or_single,
+                        RPCBatchOrSingle::Single(req)
+                            if req.method.starts_with("notifications/")
+                                && (json_val.get("id").is_none() || req.id.is_null())
+                    );
+                    if is_notification {
+                        return (
+                            202,
+                            "application/json".to_string(),
+                            resp_headers,
+                            Vec::new(),
+                        );
+                    }
+                    let resp_json =
+                        self.omni_mcp
+                            .handle_batch_or_single(batch_or_single, actor, Some(token));
                     return self.json_response_with_headers(200, resp_json, resp_headers);
                 }
                 Err(e) => {

@@ -721,6 +721,55 @@ export const SkillsStudioModal: React.FC<SkillsStudioModalProps> = ({
                     </button>
                   </div>
                 </div>
+                <div style={{ marginTop: '10px', paddingTop: '10px', borderTop: '1px solid #262838' }}>
+                  <div style={{ fontSize: '11px', color: '#9ca3af', marginBottom: '6px' }}>
+                    Mount Skills &amp; Tools as POSIX Virtual Filesystem (v7.1.0 FUSE3 / virtio-fs)
+                  </div>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                    {[
+                      {
+                        key: 'vfs-fuse',
+                        label: 'FUSE3',
+                        cmd: `omni mount /mnt/omni${pluginGroup ? ` --group ${pluginGroup}` : ''}`,
+                      },
+                      {
+                        key: 'vfs-virtiofs',
+                        label: 'virtio-fs',
+                        cmd: `omni virtiofs /run/omni-virtiofs.sock${pluginGroup ? ` --group ${pluginGroup}` : ''}`,
+                      },
+                    ].map((item) => (
+                      <div key={item.key} style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+                        <code
+                          style={{
+                            flex: 1,
+                            background: '#0e0f14',
+                            border: '1px solid #262838',
+                            borderRadius: '6px',
+                            padding: '6px 10px',
+                            fontSize: '11px',
+                            color: '#6ee7b7',
+                          }}
+                        >
+                          {item.cmd}
+                        </code>
+                        <button
+                          onClick={() => handleCopy(item.key, item.cmd)}
+                          style={{
+                            background: '#222434',
+                            color: '#e5e7eb',
+                            border: '1px solid #35384d',
+                            borderRadius: '5px',
+                            padding: '5px 8px',
+                            fontSize: '11px',
+                            cursor: 'pointer',
+                          }}
+                        >
+                          {copiedKey === item.key ? '✓' : `Copy ${item.label}`}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                </div>
               </>
             )}
           </div>

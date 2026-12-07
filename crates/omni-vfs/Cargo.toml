@@ -1,0 +1,12 @@
+[package]
+name = "omni-vfs"
+version = "7.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Pure-safe read-only virtual filesystem semantics for OmniMCP (adapted from OpenAI mcpfs)"
+
+[dependencies]
+tokio = { version = "1", features = ["sync", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }

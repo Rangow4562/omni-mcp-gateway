@@ -62,6 +62,10 @@ fn main() {
             | "wasm"
             | "skills"
             | "plugin"
+            | "fs"
+            | "mount"
+            | "virtiofs"
+            | "__vfs-helper"
             | "mock-echo-mcp"
             | "mock-bidirectional-mcp" => {
                 process::exit(run_aifx_cli(&args));

@@ -1,10 +1,17 @@
 [workspace]
-members = [".", "crates/omni-process-guard"]
+members = [
+    ".",
+    "crates/omni-process-guard",
+    "crates/omni-vfs",
+    "crates/omni-vfs-ioctl",
+    "crates/omni-fusefs",
+    "crates/omni-virtiofs",
+]
 resolver = "2"
 
 [package]
 name = "omni-mcp"
-version = "7.0.0"
+version = "7.1.0"
 rust-version = "1.75.0"
 edition = "2021"
 authors = ["Omni MCP Engineering"]
@@ -30,6 +37,10 @@ transport-http = []
 transport-grpc = []
 legacy-sse = []
 testing-mocks = []
+vfs = ["dep:omni-vfs", "async-runtime"]
+vfs-remote = ["vfs", "tls-rustls"]
+vfs-fuse = ["vfs", "dep:omni-vfs-ioctl", "dep:omni-fusefs"]
+vfs-virtiofs = ["vfs", "dep:omni-vfs-ioctl", "dep:omni-virtiofs"]
 
 [dependencies]
 getrandom = { version = "0.2", optional = true }
@@ -40,6 +51,10 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "signa
 rusqlite = { version = "0.32", features = ["bundled"], optional = true }
 wasmi = { version = "0.40", optional = true }
 omni-process-guard = { path = "crates/omni-process-guard", optional = true }
+omni-vfs = { path = "crates/omni-vfs", optional = true }
+omni-vfs-ioctl = { path = "crates/omni-vfs-ioctl", optional = true }
+omni-fusefs = { path = "crates/omni-fusefs", optional = true }
+omni-virtiofs = { path = "crates/omni-virtiofs", optional = true }
 
 [lib]
 name = "omni_mcp"

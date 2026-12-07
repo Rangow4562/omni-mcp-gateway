@@ -2,6 +2,20 @@
 
 All notable changes to Omni MCP. Per-release narrative notes live in [`docs/`](docs/).
 
+## [7.1.0] - 2026-12-07
+
+### Added
+- **POSIX Virtual Filesystem (`mcpfs` Integration)**:
+  - Added root `NOTICE` preserving `Copyright 2026, OpenAI` attribution.
+  - Pure-safe (`#![forbid(unsafe_code)]`), Edition 2021 `crates/omni-vfs` with decoupled async `VfsBackend`, lossless `uri_path`/`component`/`Tree::merge`, `CatalogBudget` (64 MiB / 262,144 nodes), single-flight LRU/TTL `Cache`, non-shadowing `--omni-project <f1,f2>` flag, and `--semantic` search hook.
+  - Dual-backend governance bridge (`src/extension/vfs_bridge.rs`): in-process `OmniGatewayVfsBackend` (`VfsScope`, `VfsMutationPolicy`, `_projection`, Hybrid RRF `SemanticIndex`, gap-safe `EventBus` cache invalidation) and `RemoteMcpVfsBackend` (hardened `HttpUpstreamSession` + `StdioUpstreamSession` in bounded `spawn_blocking`).
+  - Cross-platform `omni fs {tree, ls, cat, xattr, search, exec, export}` CLI, `GET /api/v1/vfs/tree?group=<slug>` (`AuthRole::Agent`), and copyable FUSE3/`virtio-fs` mount snippets in `ToolGroupsStudio` & `SkillsStudioModal`.
+  - Isolated Linux kernel adapters: `crates/omni-vfs-ioctl` (+ standalone `omni-fs-helper`), `crates/omni-fusefs` (`omni mount`), `crates/omni-virtiofs` (`omni virtiofs` + `tests/vhost_user.rs`) with clean non-Linux stubs.
+  - `OMNI_VFS_*` config knobs, Prometheus `omni_vfs_*` metrics on `/metrics`, and `tests/vfs_protocol_interop_tests.rs` + `tests/vfs_core_tests.rs`.
+- **Streamable HTTP & SEP-2640 Wire Reconciliation**:
+  - `SkillEngine::to_mcp_summary()` emits `uri: "skill://<slug>/SKILL.md"`, `frontmatter`, and `resources` (`size`, `digest: "sha256:..."`); `resources/directory/read` emits `mimeType: "inode/directory"` and both `resources` & `entries` across `/omni/mcp` and `/<service>/mcp`.
+  - Unified `enforce_mcp_route_auth()` across `GET`, `POST`, and `DELETE` on `/omni/mcp`, `/groups/<slug>/mcp`, and `/<service>/mcp`; HTTP `202` empty body for notifications, `Mcp-Session-Id` on `initialize`, `204` on `DELETE /*/mcp`, `405` (`Allow: POST, DELETE`) on SSE-only `GET`, and `resources.listChanged: false` under HTTP `2026-07-28`.
+
 ## [7.0.0] - 2026-11-29
 
 ### Breaking Security & Protocol Defaults
