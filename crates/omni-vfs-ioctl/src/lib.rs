@@ -157,7 +157,7 @@ pub fn invoke_mounted_tool(
     };
     // SAFETY: `fd` is a valid open file descriptor on the FUSE/virtiofs mount and `write_req`
     // points to `payload` which remains alive for the duration of the synchronous ioctl call.
-    let rc = unsafe { libc::ioctl(fd, IOCTL_CMD_WRITE_INPUT as libc::c_ulong, &write_req) };
+    let rc = unsafe { libc::ioctl(fd, IOCTL_CMD_WRITE_INPUT as libc::Ioctl, &write_req) };
     if rc < 0 {
         return Err(format!(
             "ioctl WRITE_INPUT failed: {}",
@@ -167,7 +167,7 @@ pub fn invoke_mounted_tool(
 
     let mut status_code: u64 = 0;
     // SAFETY: `status_code` is valid stack storage for the kernel ioctl output.
-    let rc = unsafe { libc::ioctl(fd, IOCTL_CMD_EXEC as libc::c_ulong, &mut status_code) };
+    let rc = unsafe { libc::ioctl(fd, IOCTL_CMD_EXEC as libc::Ioctl, &mut status_code) };
     if rc < 0 {
         return Err(format!(
             "ioctl EXEC failed: {}",
@@ -181,7 +181,7 @@ pub fn invoke_mounted_tool(
         len: out_buf.len() as u64,
     };
     // SAFETY: `out_buf` is valid writable memory of length `read_req.len`.
-    let rc = unsafe { libc::ioctl(fd, IOCTL_CMD_READ_OUTPUT as libc::c_ulong, &mut read_req) };
+    let rc = unsafe { libc::ioctl(fd, IOCTL_CMD_READ_OUTPUT as libc::Ioctl, &mut read_req) };
     if rc < 0 {
         return Err(format!(
             "ioctl READ_OUTPUT failed: {}",
