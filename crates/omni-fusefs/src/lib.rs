@@ -431,8 +431,10 @@ mod linux_fuse {
         };
 
         set_nonblocking(mounted.fd.as_raw_fd())?;
+        // SAFETY: `mounted.fd` is an `OwnedFd` uniquely owned by `AsyncFd` and remains valid,
+        // open, and non-blocking for the entire lifetime of the registration.
         let async_fd = Arc::new(
-            AsyncFd::new(mounted.fd)
+            unsafe { AsyncFd::register(mounted.fd) }
                 .map_err(|e| format!("Failed registering /dev/fuse with tokio epoll: {e}"))?,
         );
         let invocations = Arc::new(InvocationTable::new());

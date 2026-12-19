@@ -620,7 +620,7 @@ async fn linux_vhost_user_memfd_eventfd_scm_rights_split_virtqueue_e2e() {
     let mut read_in = vec![0u8; 40];
     read_in[0..8].copy_from_slice(&fh.to_le_bytes());
     read_in[16..20].copy_from_slice(&64u32.to_le_bytes());
-    let read_reply = submit_and_wait(
+    let read_resp = submit_and_wait(
         ram,
         guest_base,
         kick_fd.as_raw_fd(),
@@ -629,8 +629,8 @@ async fn linux_vhost_user_memfd_eventfd_scm_rights_split_virtqueue_e2e() {
         &mut avail_seq,
     )
     .await;
-    assert_eq!(FuseOutHeader::from_le_bytes(&read_reply).unwrap().error, 0);
-    assert_eq!(&read_reply[FUSE_OUT_HEADER_LEN..], b"hello world");
+    assert_eq!(FuseOutHeader::from_le_bytes(&read_resp).unwrap().error, 0);
+    assert_eq!(&read_resp[FUSE_OUT_HEADER_LEN..], b"hello world");
 
     let erofs_reply = submit_and_wait(
         ram,

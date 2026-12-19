@@ -670,7 +670,9 @@ mod linux_vhost {
             if set_nonblocking(worker_kick.as_raw_fd()).is_err() {
                 return;
             }
-            let Ok(kick_async) = AsyncFd::new(worker_kick) else {
+            // SAFETY: `worker_kick` is an `OwnedFd` uniquely owned by `AsyncFd` and remains valid,
+            // open, and non-blocking for the entire lifetime of the registration.
+            let Ok(kick_async) = (unsafe { AsyncFd::register(worker_kick) }) else {
                 return;
             };
 
