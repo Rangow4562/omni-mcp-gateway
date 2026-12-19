@@ -2,6 +2,30 @@
 
 All notable changes to Omni MCP. Per-release narrative notes live in [`docs/`](docs/).
 
+## [7.5.0] - 2026-12-18
+
+### Added
+- **Keyless Multi-Cloud Workload Identity & Helm `ServiceAccount` (`P1-5`)**:
+  - Upgraded pure-Rust HTTP blob client to `http_blob_exchange()` with lowercased response header capture, RFC 9112 `Transfer-Encoding: chunked` decoding, and cross-origin `301`/`302`/`303`/`307`/`308` redirect `Authorization`/`Cookie` header stripping.
+  - Added `CachedCredential<T>` (300s pre-expiry refresh skew) and `parse_iso8601_epoch()`.
+  - **AWS S3**: SigV4 `x-amz-security-token` + `X-Amz-Security-Token` support, `AWS_REGION`/`AWS_DEFAULT_REGION` fallback, and keyless credential chain: static → EKS Pod Identity (`AWS_CONTAINER_CREDENTIALS_FULL_URI` + re-reading `AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE`) → IRSA (`AWS_WEB_IDENTITY_TOKEN_FILE` + `AWS_ROLE_ARN` → STS `AssumeRoleWithWebIdentity` + zero-dep XML tag extractor).
+  - **GCP GCS**: Auto-refreshing cached `OMNI_GCS_SA_KEY_FILE` JWTs (fixing 60-minute expiry) + strictly isolated GKE Workload Identity metadata server fallback (`GCE_METADATA_HOST` / `169.254.169.254`, `Metadata-Flavor: Google`).
+  - **Azure Blob**: AKS Workload Identity (`AZURE_CLIENT_ID` + `AZURE_TENANT_ID` + re-reading `AZURE_FEDERATED_TOKEN_FILE` + `AZURE_AUTHORITY_HOST` → Entra `/oauth2/v2.0/token` → Bearer auth).
+  - Added `deploy/helm/omni-mcp/templates/serviceaccount.yaml`, wired `serviceAccountName` and conditional `azure.workload.identity/use: "true"` in `deployment.yaml`, and added Workload Identity presets to `values-{aws-eks,gcp-gke,azure-aks}.yaml`.
+- **Wasm ABI v3 Data-Plane Policy / Middleware Hooks (`P2-9`)**:
+  - Added `omni::now_epoch_ms() -> i64` host import and `execute_wasm_abi_v3_policy()` in `src/data_plane/codemode/wasm_sandbox.rs` (pure side-effect-free execution reusing compiled-module SHA-256 LRU cache, default 50k fuel / 4 MiB memory).
+  - Added `WasmPolicyHook` / `WasmPolicyHookRegistry` (`PreToolCall` | `PostToolResult`, `allow` | `deny` | `mutate`, `fail_open`, glob matching) invoked inside `MCPProxyGateway::handle_tools_call` with 0ns lock-free fast-path when empty and compile-time no-op when `sandbox-wasm` is disabled.
+  - Added `GET/POST/DELETE /api/v1/wasm-hooks` (`AuthRole::Admin`, `501` when `!sandbox-wasm`) and OpenAPI 3.1.0 documentation.
+- **Automated Git & OCI v1.1 Skill / Playbook Sync Daemon (`P2-10`)**:
+  - Added `src/control_plane/skill_sync.rs` piggybacking on `AutoSyncScheduler::tick` (works with and without `async-runtime`), configurable via `OMNI_SKILL_SYNC_SOURCES` and `GET/POST/DELETE /api/v1/skills/sources` (`AuthRole::Admin`).
+  - **Git**: SSRF-checked arg-array `Command::new("git")` (`--depth=1 --single-branch`, `GIT_TERMINAL_PROMPT=0`), `HEAD` revision diffing, `*/SKILL.md` ingestion via `publish_from_dir`, and `"skills.saved"` event publication.
+  - **OCI v1.1**: Native pure-Rust client over `http_blob_exchange` handling `401 WWW-Authenticate: Bearer`, `Docker-Content-Digest` diffing, layer SHA-256 verification, cross-origin redirect auth stripping, JSON/per-file skill layers, and pure-Rust RFC 1951/1952 `.tar.gz`/`.tar` extraction with path-traversal and symlink/hardlink rejection.
+- **Full-Stack CI Gate & Live PostgreSQL Tests (`P2-12`)**:
+  - Added `tests/postgres_live_tests.rs` (`#[ignore]` live Postgres CRUD, binary skills, chunked `PostgresFileBlobBackend`, `McpTaskRecord`, and `OAuthTokenRecord`).
+  - Added parallel `postgres-live`, `helm-k8s-lint`, and `docker-smoke` jobs to `.github/workflows/rust.yml`.
+- **Phases 1–3 Foundations Included in `v7.5.0`**:
+  - Zero-FS-side-effect remote CLI & hardened IPv6/SSRF validation (`P0-3`), cryptographically signed VFS mutation approvals (`P0-2`), binary SEP-2640 skill attachments (`P1-8`), native async `tokio`+`rustls` HTTP client (`P1-7`), real `2026-07-28` `subscriptions/listen` SSE push streaming (`P1-6`), dynamic `--watch-catalog` reload (`P0-4`), live pure-Rust Linux FUSE 7.31 / `vhost-user` `virtio-fs` data-plane (`P0-1`), and cross-platform read-only localhost WebDAV VFS mount adapter `omni fs serve-webdav` (`P2-11`).
+
 ## [7.1.0] - 2026-12-07
 
 ### Added

@@ -307,6 +307,35 @@ impl ProductionGatewayContext {
                 }
                 self.json_response(200, crate::telemetry::global_token_savings().snapshot_json())
             }
+            "/api/skills/sources" => {
+                let sources: Vec<JsonValue> = self
+                    .skill_sync_sources
+                    .list()
+                    .iter()
+                    .map(|s| s.to_json())
+                    .collect();
+                self.json_response(200, json!({"sources": JsonValue::Array(sources)}))
+            }
+            "/api/wasm-hooks" => {
+                #[cfg(not(feature = "sandbox-wasm"))]
+                {
+                    self.json_response(
+                        501,
+                        json!({"error": "Wasm policy hooks require the 'sandbox-wasm' Cargo feature"}),
+                    )
+                }
+                #[cfg(feature = "sandbox-wasm")]
+                {
+                    let hooks: Vec<JsonValue> = self
+                        .registry
+                        .wasm_hooks
+                        .list()
+                        .iter()
+                        .map(|h| h.to_json())
+                        .collect();
+                    self.json_response(200, json!({"hooks": JsonValue::Array(hooks)}))
+                }
+            }
             "/api/skills" => {
                 let qparams = parse_query_params(query);
                 let scope = crate::control_plane::SkillAccessScope {
@@ -673,6 +702,12 @@ impl ProductionGatewayContext {
                                 "responses": {"200": {"description": "VFS tree snapshot"}}
                             }
                         },
+                        "/api/v1/vfs/approve": {
+                            "post": {
+                                "summary": "Issue a single-use HMAC-SHA256 signed VFS mutation approval token bound to scope, tool, canonical args digest, and optional principal (Approver role)",
+                                "responses": {"200": {"description": "Signed VFS mutation approval token"}}
+                            }
+                        },
                         "/healthz": {
                             "get": {
                                 "summary": "Kubernetes liveness probe",
@@ -725,6 +760,28 @@ impl ProductionGatewayContext {
                                 "responses": {"200": {"description": "Saved skill manifest"}}
                             }
                         },
+                        "/api/v1/skills/sources": {
+                            "get": {
+                                "summary": "List automated Git and OCI v1.1 skill sync sources",
+                                "responses": {"200": {"description": "Configured skill sync sources"}}
+                            },
+                            "post": {
+                                "summary": "Register or update a Git or OCI v1.1 skill sync source",
+                                "responses": {"200": {"description": "Saved skill sync source"}}
+                            }
+                        },
+                        "/api/v1/skills/sources/{id}": {
+                            "delete": {
+                                "summary": "Delete a Git or OCI v1.1 skill sync source",
+                                "responses": {"200": {"description": "Deletion confirmation"}}
+                            }
+                        },
+                        "/api/v1/skills/sources/{id}/sync": {
+                            "post": {
+                                "summary": "Trigger immediate Git or OCI v1.1 skill source synchronization",
+                                "responses": {"200": {"description": "Skill synchronization outcome"}}
+                            }
+                        },
                         "/api/v1/plugin/manifest": {
                             "get": {
                                 "summary": "Generate Standard or Enterprise coding-agent plugin manifest and CLI commands",
@@ -769,6 +826,22 @@ impl ProductionGatewayContext {
                             "post": {
                                 "summary": "Register a new WebAssembly ABI v2 tool",
                                 "responses": {"200": {"description": "Registered Wasm tool"}}
+                            }
+                        },
+                        "/api/v1/wasm-hooks": {
+                            "get": {
+                                "summary": "List registered WebAssembly ABI v3 data-plane policy/middleware hooks",
+                                "responses": {"200": {"description": "Registered Wasm policy hooks"}}
+                            },
+                            "post": {
+                                "summary": "Register or update a WebAssembly ABI v3 PreToolCall/PostToolResult policy hook",
+                                "responses": {"200": {"description": "Saved Wasm policy hook"}}
+                            }
+                        },
+                        "/api/v1/wasm-hooks/{id}": {
+                            "delete": {
+                                "summary": "Delete a WebAssembly ABI v3 policy hook",
+                                "responses": {"200": {"description": "Deletion confirmation"}}
                             }
                         },
                         "/api/v1/telemetry/token-savings": {
@@ -1656,6 +1729,48 @@ impl ProductionGatewayContext {
                 json!({"success": removed.is_some(), "execution_id": exec_id}),
             );
         }
+        if let Some(hook_id) = path
+            .strip_prefix("/api/wasm-hooks/")
+            .or_else(|| path.strip_prefix("/api/v1/wasm-hooks/"))
+        {
+            #[cfg(not(feature = "sandbox-wasm"))]
+            {
+                let _ = hook_id;
+                return self.json_response(
+                    501,
+                    json!({"error": "Wasm policy hooks require the 'sandbox-wasm' Cargo feature"}),
+                );
+            }
+            #[cfg(feature = "sandbox-wasm")]
+            {
+                let id = percent_decode(hook_id.trim());
+                if id.is_empty() {
+                    return self.json_response(400, json!({"error": "Hook id is required"}));
+                }
+                let removed = self.registry.wasm_hooks.delete(&id);
+                if removed.is_some() {
+                    self.event_bus
+                        .publish("wasm_hooks.deleted", json!({"id": id.clone()}));
+                }
+                return self.json_response(200, json!({"success": removed.is_some(), "id": id}));
+            }
+        }
+        if let Some(source_id) = path
+            .strip_prefix("/api/skills/sources/")
+            .or_else(|| path.strip_prefix("/api/v1/skills/sources/"))
+        {
+            let id = percent_decode(source_id.trim());
+            if id.is_empty() {
+                return self
+                    .json_response(400, json!({"error": "Skill sync source id is required"}));
+            }
+            let removed = self.skill_sync_sources.delete(&id);
+            if removed.is_some() {
+                self.event_bus
+                    .publish("skills.source_deleted", json!({"id": id.clone()}));
+            }
+            return self.json_response(200, json!({"success": removed.is_some(), "id": id}));
+        }
         if let Some(slug) = path
             .strip_prefix("/api/skills/")
             .or_else(|| path.strip_prefix("/api/v1/skills/"))
@@ -1665,9 +1780,15 @@ impl ProductionGatewayContext {
                 return self.json_response(400, json!({"error": "Skill slug is required"}));
             }
             let removed = self.registry.delete_skill(&slug);
-            if removed.is_some() {
-                self.event_bus
-                    .publish("skills.deleted", json!({"slug": slug.clone()}));
+            if let Some(ref sk) = removed {
+                let mut ev = json!({"slug": slug.clone()});
+                if let Some(ref g) = sk.group_slug {
+                    ev.insert("group_slug", JsonValue::from(g.as_str()));
+                }
+                if let Some(ref s) = sk.server_scope {
+                    ev.insert("server_scope", JsonValue::from(s.as_str()));
+                }
+                self.event_bus.publish("skills.deleted", ev);
             }
             return self.json_response(200, json!({"success": removed.is_some(), "slug": slug}));
         }
@@ -1680,6 +1801,12 @@ impl ProductionGatewayContext {
                 return self.json_response(400, json!({"error": "Group slug is required"}));
             }
             let removed = self.registry.delete_tool_group(&slug);
+            if removed.is_some() {
+                self.event_bus.publish(
+                    "group.updated",
+                    json!({"slug": slug.clone(), "action": "deleted"}),
+                );
+            }
             return self.json_response(200, json!({"success": removed.is_some(), "slug": slug}));
         }
         if (path.starts_with("/api/servers/external/")
@@ -1713,6 +1840,12 @@ impl ProductionGatewayContext {
             let removed = self.registry.remove_server(&server_name);
             self.cache.refresh_now();
             self.gateway.semantic_cache.invalidate_service(&server_name);
+            if removed.is_some() {
+                self.event_bus.publish(
+                    "server.updated",
+                    json!({"server_name": server_name.clone(), "action": "deregistered"}),
+                );
+            }
             return self.json_response(200, json!({"success": removed.is_some()}));
         }
 
@@ -1955,6 +2088,10 @@ impl ProductionGatewayContext {
                         .apply_external_sync(&server_name, initial_tools);
                 }
                 self.cache.refresh_now();
+                self.event_bus.publish(
+                    "server.updated",
+                    json!({"server_name": server_name.clone(), "action": "registered"}),
+                );
 
                 self.json_response(
                     200,
@@ -2034,6 +2171,16 @@ impl ProductionGatewayContext {
                     Ok(sync_res) => {
                         self.cache.refresh_now();
                         self.gateway.semantic_cache.invalidate_service(&server_name);
+                        self.event_bus.publish(
+                            "server.updated",
+                            json!({
+                                "server_name": server_name.clone(),
+                                "action": "rediscovered",
+                                "added": sync_res.added as i64,
+                                "updated": sync_res.updated as i64,
+                                "retired": sync_res.retired as i64
+                            }),
+                        );
                         self.json_response(
                             200,
                             json!({
@@ -2074,11 +2221,19 @@ impl ProductionGatewayContext {
                 let removed = self.registry.remove_server(&server_name);
                 self.cache.refresh_now();
                 self.gateway.semantic_cache.invalidate_service(&server_name);
+                if removed.is_some() {
+                    self.event_bus.publish(
+                        "server.updated",
+                        json!({"server_name": server_name.clone(), "action": "deregistered"}),
+                    );
+                }
                 self.json_response(200, json!({"success": removed.is_some()}))
             }
             "/api/crawler/trigger" => {
                 let res = self.crawler.run_discovery_workflow();
                 self.cache.refresh_now();
+                self.event_bus
+                    .publish("registry.reloaded", json!({"source": "crawler"}));
                 self.json_response(200, res)
             }
             "/api/tools/toggle_status" => {
@@ -2100,6 +2255,17 @@ impl ProductionGatewayContext {
                 self.gateway
                     .semantic_cache
                     .invalidate_service(&decoded_s_name);
+                if ok {
+                    self.event_bus.publish(
+                        "tool.updated",
+                        json!({
+                            "server_name": decoded_s_name.clone(),
+                            "tool_name": t_name,
+                            "status": status_str,
+                            "action": "status_toggled"
+                        }),
+                    );
+                }
                 self.json_response(200, json!({"success": ok}))
             }
             "/api/servers/toggle_status" => {
@@ -2117,6 +2283,16 @@ impl ProductionGatewayContext {
                     .registry
                     .toggle_server_status(&decoded_s_name, new_status);
                 self.cache.refresh_now();
+                if ok {
+                    self.event_bus.publish(
+                        "server.updated",
+                        json!({
+                            "server_name": decoded_s_name.clone(),
+                            "status": status_str,
+                            "action": "status_toggled"
+                        }),
+                    );
+                }
                 self.json_response(200, json!({"success": ok}))
             }
             "/api/tools/propose_update" => {
@@ -2163,6 +2339,14 @@ impl ProductionGatewayContext {
                 match self.registry.approve_diff(diff_id, approver) {
                     Ok(true) => {
                         self.cache.refresh_now();
+                        self.event_bus.publish(
+                            "tool.updated",
+                            json!({
+                                "diff_id": diff_id,
+                                "approver": approver,
+                                "action": "diff_approved"
+                            }),
+                        );
                         self.json_response(200, json!({"success": true}))
                     }
                     Ok(false) => self.json_response(
@@ -2171,6 +2355,132 @@ impl ProductionGatewayContext {
                     ),
                     Err(e) if e.contains("CONFLICT") => {
                         self.json_response(409, json!({"error": e}))
+                    }
+                    Err(e) => self.json_response(400, json!({"error": e})),
+                }
+            }
+            "/api/vfs/approve" => {
+                let raw_tool = body
+                    .get("tool_name")
+                    .or_else(|| body.get("toolName"))
+                    .or_else(|| body.get("tool_path"))
+                    .or_else(|| body.get("toolPath"))
+                    .or_else(|| body.get("tool"))
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("");
+                let tool_name = crate::extension::vfs_approval::normalize_vfs_tool_name(raw_tool);
+                if tool_name.is_empty() {
+                    return self.json_response(
+                        400,
+                        json!({"error": "Missing required 'tool_name' (or 'tool_path')"}),
+                    );
+                }
+                let scope_label = if let Some(s) = body
+                    .get("scope_label")
+                    .or_else(|| body.get("scopeLabel"))
+                    .or_else(|| body.get("scope"))
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if s == "fleet" {
+                        "omni-fleet".to_string()
+                    } else if s == "proxy" {
+                        "omni-proxy".to_string()
+                    } else if let Some(g) = s.strip_prefix("group:") {
+                        format!("group-{g}")
+                    } else if let Some(srv) = s.strip_prefix("service:") {
+                        srv.to_string()
+                    } else {
+                        s.to_string()
+                    }
+                } else if let Some(g) = body
+                    .get("group")
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    format!("group-{g}")
+                } else if let Some(srv) = body
+                    .get("service")
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    srv.to_string()
+                } else if body.get("proxy").and_then(|x| x.as_bool()).unwrap_or(false) {
+                    "omni-proxy".to_string()
+                } else {
+                    "omni-fleet".to_string()
+                };
+                let args = match body.get("arguments").or_else(|| body.get("args")) {
+                    None | Some(JsonValue::Null) => JsonValue::object(),
+                    Some(v) if v.is_object() => v.clone(),
+                    Some(_) => {
+                        return self.json_response(
+                            400,
+                            json!({"error": "Invalid 'arguments': must be a JSON object"}),
+                        );
+                    }
+                };
+                let ttl_sec = match body
+                    .get("ttl_sec")
+                    .or_else(|| body.get("ttlSec"))
+                    .or_else(|| body.get("ttl"))
+                {
+                    None | Some(JsonValue::Null) => {
+                        crate::extension::vfs_approval::DEFAULT_VFS_APPROVAL_TTL_SEC
+                    }
+                    Some(v) => match v.as_u64() {
+                        Some(n) => n,
+                        None => {
+                            return self.json_response(
+                                400,
+                                json!({"error": "Invalid 'ttl_sec': must be a positive integer"}),
+                            );
+                        }
+                    },
+                };
+                let subject = body
+                    .get("subject")
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+
+                let signer = crate::extension::vfs_approval::VfsApprovalSigner::from_env_or_config(
+                    Some(&self.config.auth_secret),
+                );
+                match signer.issue(&scope_label, tool_name, &args, subject, ttl_sec) {
+                    Ok(issued) => {
+                        self.audit_store.record_invocation(
+                            actor,
+                            &issued.scope_label,
+                            &issued.tool_name,
+                            &json!({
+                                "args_sha256": issued.args_sha256.clone(),
+                                "subject": issued.subject.clone(),
+                                "expires_at": issued.expires_at as i64,
+                                "nonce": issued.nonce.clone(),
+                                "ttl_sec": ttl_sec as i64
+                            }),
+                            "VFS_APPROVAL_ISSUED",
+                            0,
+                        );
+                        self.json_response(
+                            200,
+                            json!({
+                                "approval_token": issued.token.clone(),
+                                "token": issued.token,
+                                "scope": issued.scope_label,
+                                "tool_name": issued.tool_name,
+                                "args_sha256": issued.args_sha256,
+                                "subject": issued.subject,
+                                "expires_at": issued.expires_at as i64,
+                                "ttl_sec": ttl_sec as i64,
+                                "nonce": issued.nonce,
+                                "approver": actor,
+                            }),
+                        )
                     }
                     Err(e) => self.json_response(400, json!({"error": e})),
                 }
@@ -2188,6 +2498,17 @@ impl ProductionGatewayContext {
                 let ok = self.registry.rollback_tool(s_name, t_name, target_v);
                 self.cache.refresh_now();
                 self.gateway.semantic_cache.invalidate_service(s_name);
+                if ok {
+                    self.event_bus.publish(
+                        "tool.updated",
+                        json!({
+                            "server_name": s_name,
+                            "tool_name": t_name,
+                            "target_version": target_v as i64,
+                            "action": "rolled_back"
+                        }),
+                    );
+                }
                 self.json_response(200, json!({"success": ok}))
             }
             "/api/execute" => {
@@ -2328,7 +2649,110 @@ impl ProductionGatewayContext {
                     entries,
                 );
                 let saved = self.registry.save_tool_group(group);
+                self.event_bus.publish(
+                    "group.updated",
+                    json!({"slug": saved.slug.clone(), "action": "saved"}),
+                );
                 self.json_response(200, json!({"group": saved.to_json()}))
+            }
+            "/api/wasm-hooks" => {
+                #[cfg(not(feature = "sandbox-wasm"))]
+                {
+                    self.json_response(
+                        501,
+                        json!({"error": "Wasm policy hooks require the 'sandbox-wasm' Cargo feature"}),
+                    )
+                }
+                #[cfg(feature = "sandbox-wasm")]
+                {
+                    let hook = match crate::data_plane::WasmPolicyHook::from_json(&body) {
+                        Ok(h) => h,
+                        Err(e) => return self.json_response(400, json!({"error": e})),
+                    };
+                    match self.registry.wasm_hooks.upsert(hook) {
+                        Ok(saved) => {
+                            self.event_bus.publish("wasm_hooks.saved", saved.to_json());
+                            self.json_response(
+                                200,
+                                json!({"success": true, "hook": saved.to_json()}),
+                            )
+                        }
+                        Err(e) => self.json_response(400, json!({"error": e})),
+                    }
+                }
+            }
+            "/api/skills/sources" => {
+                let source = match crate::control_plane::SkillSyncSource::from_json(&body) {
+                    Ok(s) => s,
+                    Err(e) => return self.json_response(400, json!({"error": e})),
+                };
+                match self.skill_sync_sources.upsert(source) {
+                    Ok(saved) => {
+                        self.event_bus
+                            .publish("skills.source_saved", saved.to_json());
+                        let sync_now = body
+                            .get("sync_now")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        if sync_now {
+                            match crate::control_plane::sync_skill_source(
+                                self,
+                                &saved,
+                                now_epoch_secs(),
+                            ) {
+                                Ok(outcome) => {
+                                    let updated =
+                                        self.skill_sync_sources.get(&saved.id).unwrap_or(saved);
+                                    self.json_response(
+                                        200,
+                                        json!({
+                                            "success": true,
+                                            "source": updated.to_json(),
+                                            "sync": outcome.to_json()
+                                        }),
+                                    )
+                                }
+                                Err(e) => self.json_response(
+                                    502,
+                                    json!({
+                                        "success": false,
+                                        "source": saved.to_json(),
+                                        "error": e
+                                    }),
+                                ),
+                            }
+                        } else {
+                            self.json_response(
+                                200,
+                                json!({"success": true, "source": saved.to_json()}),
+                            )
+                        }
+                    }
+                    Err(e) => self.json_response(400, json!({"error": e})),
+                }
+            }
+            _ if path.starts_with("/api/skills/sources/") && path.ends_with("/sync") => {
+                let id = path
+                    .strip_prefix("/api/skills/sources/")
+                    .and_then(|s| s.strip_suffix("/sync"))
+                    .map(|s| percent_decode(s.trim()))
+                    .unwrap_or_default();
+                if id.is_empty() {
+                    return self
+                        .json_response(400, json!({"error": "Skill sync source id is required"}));
+                }
+                let Some(src) = self.skill_sync_sources.get(&id) else {
+                    return self.json_response(
+                        404,
+                        json!({"error": format!("Skill sync source '{}' not found", id)}),
+                    );
+                };
+                match crate::control_plane::sync_skill_source(self, &src, now_epoch_secs()) {
+                    Ok(outcome) => {
+                        self.json_response(200, json!({"success": true, "sync": outcome.to_json()}))
+                    }
+                    Err(e) => self.json_response(502, json!({"success": false, "error": e})),
+                }
             }
             "/api/wasm-tools" => {
                 let server_name = body

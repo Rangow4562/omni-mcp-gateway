@@ -48,6 +48,7 @@ pub struct MCPProxyGateway {
     pub traces: Option<Arc<RwLock<VecDeque<TraceSpan>>>>,
     pub otlp_worker: Option<Arc<crate::telemetry::OtlpBatchWorker>>,
     pub task_manager: Option<crate::data_plane::TaskManager>,
+    pub subscriptions: Arc<crate::server::SubscriptionRegistry>,
 }
 
 impl MCPProxyGateway {
@@ -66,6 +67,7 @@ impl MCPProxyGateway {
             traces: None,
             otlp_worker: None,
             task_manager: None,
+            subscriptions: Arc::new(crate::server::SubscriptionRegistry::new()),
         }
     }
 
@@ -88,7 +90,16 @@ impl MCPProxyGateway {
             traces: None,
             otlp_worker: None,
             task_manager: None,
+            subscriptions: Arc::new(crate::server::SubscriptionRegistry::new()),
         }
+    }
+
+    pub fn with_subscriptions(
+        mut self,
+        subscriptions: Arc<crate::server::SubscriptionRegistry>,
+    ) -> Self {
+        self.subscriptions = subscriptions;
+        self
     }
 
     pub fn with_otlp_worker(mut self, worker: Arc<crate::telemetry::OtlpBatchWorker>) -> Self {
@@ -231,6 +242,124 @@ impl MCPProxyGateway {
             "skills/get" => self.handle_service_skills_get(&server, request),
             "resources/read" => self.handle_service_resources_read(&server, request),
             "resources/directory/read" => self.handle_service_directory_read(&server, request),
+            "resources/subscribe" => {
+                let uri = request
+                    .params
+                    .get("uri")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if uri.is_empty() {
+                    return RPCResponse::err(
+                        request.id.clone(),
+                        RPCError::new(
+                            INVALID_PARAMS,
+                            "Parameter 'uri' is required for resources/subscribe",
+                        ),
+                    );
+                }
+                if let Some(rest) = uri.strip_prefix("ext://") {
+                    if let Some((srv_name, _)) = rest.split_once('/') {
+                        if srv_name != server.name {
+                            return RPCResponse::err(
+                                request.id.clone(),
+                                RPCError::new(
+                                    METHOD_NOT_FOUND,
+                                    format!(
+                                        "Resource '{}' is not in service '{}'",
+                                        uri, server.name
+                                    ),
+                                ),
+                            );
+                        }
+                    }
+                }
+                let scope_key = format!("service:{}", server.name);
+                if let Err(msg) = self.subscriptions.try_subscribe(&scope_key, uri) {
+                    return RPCResponse::err(
+                        request.id.clone(),
+                        RPCError::new(INVALID_PARAMS, msg),
+                    );
+                }
+                RPCResponse::ok(
+                    request.id.clone(),
+                    json!({"subscribed": true, "uri": uri, "resultType": "complete"}),
+                )
+            }
+            "resources/unsubscribe" => {
+                let uri = request
+                    .params
+                    .get("uri")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if uri.is_empty() {
+                    return RPCResponse::err(
+                        request.id.clone(),
+                        RPCError::new(
+                            INVALID_PARAMS,
+                            "Parameter 'uri' is required for resources/unsubscribe",
+                        ),
+                    );
+                }
+                let scope_key = format!("service:{}", server.name);
+                self.subscriptions.unsubscribe(&scope_key, uri);
+                RPCResponse::ok(
+                    request.id.clone(),
+                    json!({"unsubscribed": true, "uri": uri, "resultType": "complete"}),
+                )
+            }
+            "subscriptions/listen" => {
+                let scope_key = format!("service:{}", server.name);
+                let mut uris_to_sub = Vec::new();
+                if let Some(uri) = request
+                    .params
+                    .get("uri")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    uris_to_sub.push(uri);
+                }
+                if let Some(uris) = request.params.get("uris").and_then(|v| v.as_array()) {
+                    for u in uris.iter().filter_map(|v| v.as_str()) {
+                        let trimmed = u.trim();
+                        if !trimmed.is_empty() {
+                            uris_to_sub.push(trimmed);
+                        }
+                    }
+                }
+                for uri in &uris_to_sub {
+                    if let Some(rest) = uri.strip_prefix("ext://") {
+                        if let Some((srv_name, _)) = rest.split_once('/') {
+                            if srv_name != server.name {
+                                return RPCResponse::err(
+                                    request.id.clone(),
+                                    RPCError::new(
+                                        METHOD_NOT_FOUND,
+                                        format!(
+                                            "Resource '{}' is not in service '{}'",
+                                            uri, server.name
+                                        ),
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+                for uri in uris_to_sub {
+                    if let Err(msg) = self.subscriptions.try_subscribe(&scope_key, uri) {
+                        return RPCResponse::err(
+                            request.id.clone(),
+                            RPCError::new(INVALID_PARAMS, msg),
+                        );
+                    }
+                }
+                RPCResponse::ok(
+                    request.id.clone(),
+                    json!({"status": "ok", "resultType": "complete"}),
+                )
+            }
             other => RPCResponse::err(
                 request.id.clone(),
                 RPCError::new(
@@ -336,17 +465,28 @@ impl MCPProxyGateway {
                 server_scope: Some(server.name.clone()),
             };
             return match engine.read_skill_resource(uri, &scope) {
-                Ok((resolved_uri, mime, text)) => RPCResponse::ok(
-                    request.id.clone(),
-                    json!({
-                        "contents": [{
+                Ok((resolved_uri, mime, payload, is_binary)) => {
+                    let content_item = if is_binary {
+                        json!({
                             "uri": resolved_uri,
                             "mimeType": mime,
-                            "text": text
-                        }],
-                        "resultType": "complete"
-                    }),
-                ),
+                            "blob": payload
+                        })
+                    } else {
+                        json!({
+                            "uri": resolved_uri,
+                            "mimeType": mime,
+                            "text": payload
+                        })
+                    };
+                    RPCResponse::ok(
+                        request.id.clone(),
+                        json!({
+                            "contents": [content_item],
+                            "resultType": "complete"
+                        }),
+                    )
+                }
                 Err(e) => RPCResponse::err(request.id.clone(), RPCError::new(INVALID_PARAMS, e)),
             };
         }
@@ -737,6 +877,33 @@ impl MCPProxyGateway {
             }
         }
 
+        // 2.6. Wasm ABI v3 PreToolCall Policy/Middleware Hooks (0ns fast-path when empty)
+        match self.cache.registry.wasm_hooks.evaluate_pre_tool_call(
+            &server.name,
+            &tool.name,
+            caller_actor,
+            tool.is_mutation,
+            &arguments,
+        ) {
+            Ok(Some(mutated_args)) => {
+                arguments = mutated_args;
+            }
+            Ok(None) => {}
+            Err((hook_id, deny_reason)) => {
+                return RPCResponse::err(
+                    request.id.clone(),
+                    RPCError::with_data(
+                        UNAUTHORIZED,
+                        deny_reason,
+                        json!({
+                            "hook_id": hook_id,
+                            "phase": "pre_tool_call"
+                        }),
+                    ),
+                );
+            }
+        }
+
         // 3. Check Circuit Breaker for Downstream Service
         if let Err(cb_err) = self.circuit_breaker.allow_request(&server.name) {
             return RPCResponse::err(request.id.clone(), RPCError::new(CIRCUIT_OPEN, cb_err));
@@ -870,7 +1037,11 @@ impl MCPProxyGateway {
         }
 
         // 6. Protocol Translation & Downstream Execution via Muttley (with semantic cache & resilient fallback)
-        let cache_key = SemanticResponseCache::make_key(&server.name, &tool.name, &arguments);
+        let mut cache_key = SemanticResponseCache::make_key(&server.name, &tool.name, &arguments);
+        let hook_gen = self.cache.registry.wasm_hooks.generation();
+        if hook_gen > 0 {
+            cache_key.push_str(&format!(":wh{}", hook_gen));
+        }
         let mut fallback_invoked = false;
         let mut fallback_tool_name = String::new();
 
@@ -970,8 +1141,35 @@ impl MCPProxyGateway {
         };
 
         // 7. Apply Response Projection (GraphQL-like field trimming)
-        let projected_result =
+        let mut projected_result =
             ResponseProjectionEngine::apply_projection(&raw_result, projection_paths.as_deref());
+
+        // 7.5. Wasm ABI v3 PostToolResult Policy/Middleware Hooks (0ns fast-path when empty)
+        match self.cache.registry.wasm_hooks.evaluate_post_tool_result(
+            &server.name,
+            &tool.name,
+            caller_actor,
+            &arguments,
+            &projected_result,
+        ) {
+            Ok(Some(mutated_res)) => {
+                projected_result = mutated_res;
+            }
+            Ok(None) => {}
+            Err((hook_id, deny_reason)) => {
+                return RPCResponse::err(
+                    request.id.clone(),
+                    RPCError::with_data(
+                        UNAUTHORIZED,
+                        deny_reason,
+                        json!({
+                            "hook_id": hook_id,
+                            "phase": "post_tool_result"
+                        }),
+                    ),
+                );
+            }
+        }
 
         // 8. Apply PII & Secret Redaction
         let effective_policy = tool

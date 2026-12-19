@@ -1,11 +1,16 @@
 //! Cross-platform `omni fs`, Linux `omni mount`, `omni virtiofs`, and `__vfs-helper` CLI handlers (v7.1.0).
 
-use crate::extension::vfs_bridge::{
-    global_vfs_metrics, spawn_event_bus_invalidator, OmniGatewayVfsBackend, RemoteMcpVfsBackend,
-    VfsMutationPolicy, VfsScope,
+use crate::extension::vfs_approval::{
+    normalize_vfs_tool_name, VfsApprovalSigner, DEFAULT_VFS_APPROVAL_TTL_SEC,
 };
+use crate::extension::vfs_bridge::{
+    global_vfs_metrics, spawn_event_bus_invalidator, spawn_remote_catalog_watcher,
+    OmniGatewayVfsBackend, RemoteMcpVfsBackend, VfsMutationPolicy, VfsScope,
+};
+use crate::extension::vfs_webdav::{print_webdav_mount_banner, spawn_webdav_server, WebDavConfig};
+use crate::json::JsonValue;
 use crate::models::SessionMode;
-use crate::upstream::http::HttpUpstreamSession;
+use crate::upstream::http::{validate_upstream_url_and_resolve, HttpUpstreamSession};
 use omni_vfs::backend::VfsBackend;
 use omni_vfs::json::JsonValue as VfsJsonValue;
 use omni_vfs::{FileKind, OpenLimits, ToolStatus, Vfs, ROOT};
@@ -100,6 +105,7 @@ fn parse_common_flags(args: &[String]) -> (CommonVfsFlags, Vec<String>) {
 type BuiltVfsBackend = (
     Arc<dyn VfsBackend>,
     Option<Arc<crate::server::ProductionGatewayContext>>,
+    Option<Arc<HttpUpstreamSession>>,
 );
 
 fn build_backend(
@@ -108,8 +114,17 @@ fn build_backend(
 ) -> Result<BuiltVfsBackend, String> {
     let policy = VfsMutationPolicy::resolve(flags.mutation_policy.as_deref(), default_policy)?;
     if let Some(ref url) = flags.url {
-        let bearer_ref = flags.bearer_env.as_ref().map(|e| format!("env:{e}"));
-        let secrets_dir = std::env::temp_dir().join("omni-vfs-secrets");
+        // Validate URL syntax, scheme, SSRF deny-list, and DNS resolution eagerly before
+        // constructing any session or runtime so bad/SSRF URLs fail fast with zero FS side effects.
+        validate_upstream_url_and_resolve(url, flags.allow_loopback)?;
+        let bearer_ref = flags.bearer_env.as_ref().map(|e| {
+            let trimmed = e.trim();
+            if trimmed.starts_with('{') && trimmed.ends_with('}') {
+                trimmed.to_string()
+            } else {
+                format!("{{env:{trimmed}}}")
+            }
+        });
         // Read remote VFS knobs directly from env (do NOT call `OmniConfig::from_env()`,
         // which eagerly creates `OMNI_DATA_DIR` on disk).
         let remote_timeout_ms = std::env::var("OMNI_VFS_REMOTE_TIMEOUT_MS")
@@ -131,13 +146,15 @@ fn build_backend(
             bearer_ref,
             BTreeMap::new(),
             SessionMode::Stateful,
-            secrets_dir,
+            PathBuf::new(),
             remote_timeout_ms,
             flags.allow_loopback,
         )
+        .with_stateless_auth(true)
         .with_max_response_bytes(max_response_bytes);
         let backend = RemoteMcpVfsBackend::from_http("remote-mcp", session, policy, max_inflight);
-        return Ok((Arc::new(backend), None));
+        let http_session = backend.http_session();
+        return Ok((Arc::new(backend), None, http_session));
     }
 
     let ctx = Arc::new(crate::server::get_gateway_context().clone());
@@ -151,7 +168,7 @@ fn build_backend(
         VfsScope::Fleet
     };
     let backend = OmniGatewayVfsBackend::new(ctx.clone(), scope, policy, "vfs-cli");
-    Ok((Arc::new(backend), Some(ctx)))
+    Ok((Arc::new(backend), Some(ctx), None))
 }
 
 fn helper_executable_path() -> PathBuf {
@@ -193,32 +210,261 @@ pub fn run_vfs_helper(args: &[String]) -> i32 {
     }
 }
 
-/// Dispatches `omni fs {tree, ls, cat, xattr, search, exec, export}`.
+/// Issues a cryptographically signed VFS mutation approval token for `omni fs approve`.
+///
+/// Supports two modes with zero local DB/WAL side effects:
+/// 1. Remote gateway issuance when `--url <url>` is passed (`POST <base>/api/v1/vfs/approve`).
+/// 2. Local HMAC-SHA256 signing when `OMNI_VFS_APPROVAL_SECRET` or `OMNI_AUTH_SECRET` is set.
+///
+/// Fails fast if neither `--url` nor a shared secret environment variable is configured.
+pub fn issue_vfs_approval_cli(args: &[String]) -> Result<JsonValue, String> {
+    let (flags, rest) = parse_common_flags(args);
+    let mut tool_path: Option<String> = None;
+    let mut raw_args = "{}".to_string();
+    let mut ttl_sec: u64 = DEFAULT_VFS_APPROVAL_TTL_SEC;
+    let mut subject: Option<String> = None;
+    let mut scope_override: Option<String> = None;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--args" => {
+                if i + 1 >= rest.len() {
+                    return Err("Missing JSON value after '--args'".to_string());
+                }
+                raw_args = rest[i + 1].clone();
+                i += 2;
+            }
+            other if other.starts_with("--args=") => {
+                raw_args = other.trim_start_matches("--args=").to_string();
+                i += 1;
+            }
+            "--ttl-sec" | "--ttl" => {
+                if i + 1 >= rest.len() {
+                    return Err(format!("Missing seconds value after '{}'", rest[i]));
+                }
+                ttl_sec = rest[i + 1]
+                    .parse()
+                    .map_err(|_| format!("Invalid --ttl-sec value '{}'", rest[i + 1]))?;
+                i += 2;
+            }
+            other if other.starts_with("--ttl-sec=") || other.starts_with("--ttl=") => {
+                let v = other
+                    .strip_prefix("--ttl-sec=")
+                    .or_else(|| other.strip_prefix("--ttl="))
+                    .unwrap_or("");
+                ttl_sec = v
+                    .parse()
+                    .map_err(|_| format!("Invalid --ttl-sec value '{v}'"))?;
+                i += 1;
+            }
+            "--subject" => {
+                if i + 1 >= rest.len() {
+                    return Err("Missing principal value after '--subject'".to_string());
+                }
+                subject = Some(rest[i + 1].clone());
+                i += 2;
+            }
+            other if other.starts_with("--subject=") => {
+                subject = Some(other.trim_start_matches("--subject=").to_string());
+                i += 1;
+            }
+            "--scope" => {
+                if i + 1 >= rest.len() {
+                    return Err("Missing scope value after '--scope'".to_string());
+                }
+                scope_override = Some(rest[i + 1].clone());
+                i += 2;
+            }
+            other if other.starts_with("--scope=") => {
+                scope_override = Some(other.trim_start_matches("--scope=").to_string());
+                i += 1;
+            }
+            "--pretty" => {
+                i += 1;
+            }
+            other if !other.starts_with('-') && tool_path.is_none() => {
+                tool_path = Some(other.to_string());
+                i += 1;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!(
+                    "Unknown option '{other}' for `omni fs approve`. Run `omni fs --help` for usage."
+                ));
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+
+    let raw_tool = tool_path.ok_or_else(|| {
+        "Usage: omni fs approve <tool_path> [--args '<json>'] [--ttl-sec 120] [--subject <id>] [--url <url>]".to_string()
+    })?;
+    let tool_name = normalize_vfs_tool_name(&raw_tool);
+    if tool_name.is_empty() {
+        return Err(format!("Invalid tool path '{raw_tool}'"));
+    }
+    let parsed_args =
+        JsonValue::parse(&raw_args).map_err(|e| format!("Invalid --args JSON: {e}"))?;
+    if !parsed_args.is_object() {
+        return Err(
+            "Invalid --args JSON: expected a JSON object (e.g. '{\"amount\":50}')".to_string(),
+        );
+    }
+    let scope_label = if let Some(s) = scope_override {
+        s
+    } else if let Some(ref g) = flags.group {
+        format!("group-{g}")
+    } else if let Some(ref s) = flags.service {
+        s.clone()
+    } else if flags.proxy {
+        "omni-proxy".to_string()
+    } else {
+        "omni-fleet".to_string()
+    };
+
+    if let Some(ref url) = flags.url {
+        // Validate the raw URL eagerly before rewriting so whitespace/CRLF/userinfo/SSRF
+        // are rejected identically to `build_backend`.
+        let (_, authority, raw_path) =
+            validate_upstream_url_and_resolve(url, flags.allow_loopback)?;
+        let scheme = if url.starts_with("https://") {
+            "https"
+        } else {
+            "http"
+        };
+        let path_only = raw_path
+            .split('?')
+            .next()
+            .unwrap_or("/")
+            .trim_end_matches('/');
+        let approve_url = if path_only.ends_with("/api/v1/vfs/approve")
+            || path_only.ends_with("/api/vfs/approve")
+        {
+            format!("{scheme}://{authority}{path_only}")
+        } else if path_only.is_empty() || path_only == "/mcp" || path_only.ends_with("/mcp") {
+            // Strip `/mcp`, `/omni/mcp`, `/<service>/mcp`, `/groups/<slug>/mcp` to gateway origin.
+            format!("{scheme}://{authority}/api/v1/vfs/approve")
+        } else {
+            format!("{scheme}://{authority}{path_only}/api/v1/vfs/approve")
+        };
+        validate_upstream_url_and_resolve(&approve_url, flags.allow_loopback)?;
+        let bearer_ref = flags.bearer_env.as_ref().map(|e| {
+            let t = e.trim();
+            if t.starts_with('{') && t.ends_with('}') {
+                t.to_string()
+            } else {
+                format!("{{env:{t}}}")
+            }
+        });
+        let timeout_ms = std::env::var("OMNI_VFS_REMOTE_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(30_000);
+        let session = HttpUpstreamSession::new(
+            "vfs-approve",
+            approve_url,
+            bearer_ref,
+            BTreeMap::new(),
+            SessionMode::Stateless,
+            PathBuf::new(),
+            timeout_ms,
+            flags.allow_loopback,
+        )
+        .with_stateless_auth(true);
+        let mut req_payload = json!({
+            "scope_label": scope_label,
+            "tool_name": tool_name,
+            "arguments": parsed_args,
+            "ttl_sec": ttl_sec as i64,
+        });
+        if let Some(ref subj) = subject {
+            req_payload.insert("subject", JsonValue::from(subj.as_str()));
+        }
+        let (status, resp_bytes) =
+            session.post_raw_json(&req_payload.to_string_compact().into_bytes())?;
+        let resp_text = String::from_utf8_lossy(&resp_bytes);
+        if status != 200 {
+            return Err(format!(
+                "Remote approval endpoint returned HTTP {}: {}",
+                status, resp_text
+            ));
+        }
+        return JsonValue::parse(&resp_text)
+            .map_err(|e| format!("Invalid JSON from remote approval endpoint: {e}"));
+    }
+
+    let signer = VfsApprovalSigner::from_env_strict().ok_or_else(|| {
+        "Cannot issue VFS approval token: set OMNI_VFS_APPROVAL_SECRET or OMNI_AUTH_SECRET for local signing, or pass --url <gateway-url> to request approval via POST /api/v1/vfs/approve."
+            .to_string()
+    })?;
+    let issued = signer.issue(
+        &scope_label,
+        tool_name,
+        &parsed_args,
+        subject.as_deref(),
+        ttl_sec,
+    )?;
+    Ok(json!({
+        "approval_token": issued.token.clone(),
+        "token": issued.token,
+        "scope": issued.scope_label,
+        "tool_name": issued.tool_name,
+        "args_sha256": issued.args_sha256,
+        "subject": issued.subject,
+        "expires_at": issued.expires_at as i64,
+        "ttl_sec": ttl_sec as i64,
+        "nonce": issued.nonce,
+    }))
+}
+
+/// Dispatches `omni fs {tree, ls, cat, xattr, search, exec, approve, export, serve-webdav}`.
 pub fn run_vfs_fs(args: &[String]) -> i32 {
     let action = args.first().map(|s| s.as_str()).unwrap_or("help");
     if matches!(action, "help" | "--help" | "-h") {
         println!(
             "Usage: omni fs <subcommand> [options]\n\n\
              Subcommands:\n\
-               tree   [--group <slug> | --service <name> | --proxy | --url <url>] [--json]\n\
-               ls     [path] [--group <slug> | --service <name> | --url <url>]\n\
-               cat    <path> [--group <slug> | --service <name> | --url <url>]\n\
-               xattr  <path> [attr_name] [--group <slug> | --service <name> | --url <url>]\n\
-               search <query> [--tools|--resources|--skills] [--semantic] [--limit N]\n\
-               exec   <tool_path> [--args '<json>'] [--omni-project f1,f2] [--pretty] [--mutation-policy deny|approve|allow]\n\
-               export <out_dir> [--group <slug> | --service <name> | --url <url>]"
+               tree          [--group <slug> | --service <name> | --proxy | --url <url>] [--json]\n\
+               ls            [path] [--group <slug> | --service <name> | --url <url>]\n\
+               cat           <path> [--group <slug> | --service <name> | --url <url>]\n\
+               xattr         <path> [attr_name] [--group <slug> | --service <name> | --url <url>]\n\
+               search        <query> [--tools|--resources|--skills] [--semantic] [--limit N]\n\
+               exec          <tool_path> [--args '<json>'] [--omni-project f1,f2] [--pretty] [--mutation-policy deny|approve|allow]\n\
+               approve       <tool_path> [--args '<json>'] [--ttl-sec 120] [--subject <id>] [--url <url>]\n\
+               export        <out_dir> [--group <slug> | --service <name> | --url <url>]\n\
+               serve-webdav  [--port 0] [--mount <dir|drive>] [--no-exec] [--watch-catalog] [--watch-interval-ms <N>]"
         );
         return 0;
     }
 
+    if action == "approve" {
+        let pretty = args[1..].iter().any(|a| a == "--pretty");
+        return match issue_vfs_approval_cli(&args[1..]) {
+            Ok(out) => {
+                if pretty {
+                    println!("{}", out.to_string_pretty());
+                } else {
+                    println!("{}", out.to_string_compact());
+                }
+                0
+            }
+            Err(e) => {
+                eprintln!("[!] {e}");
+                1
+            }
+        };
+    }
+
     let (flags, rest) = parse_common_flags(&args[1..]);
-    let (backend, _ctx) = match build_backend(&flags, VfsMutationPolicy::RequireApproval) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("[!] {e}");
-            return 1;
-        }
-    };
+    let (backend, ctx_opt, http_opt) =
+        match build_backend(&flags, VfsMutationPolicy::RequireApproval) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("[!] {e}");
+                return 1;
+            }
+        };
     let helper = helper_executable_path();
 
     let res = run_async(async move {
@@ -447,6 +693,63 @@ pub fn run_vfs_fs(args: &[String]) -> i32 {
                 println!("Exported {} VFS files to '{}'", count, out_path.display());
                 Ok(0)
             }
+            "serve-webdav" => {
+                let (watch_catalog, watch_interval_ms, wd_rest) = parse_watch_flags(&rest)?;
+                let (port, mount_target, enable_exec) = parse_webdav_flags(&wd_rest)?;
+                let mut config = WebDavConfig::new(port);
+                if !enable_exec {
+                    config = config.with_exec_token(None);
+                }
+                let invalidator =
+                    ctx_opt.map(|ctx| spawn_event_bus_invalidator(ctx, vfs.clone(), watch_catalog));
+                let remote_watcher = if watch_catalog {
+                    http_opt.map(|http| {
+                        spawn_remote_catalog_watcher(
+                            http,
+                            vfs.clone(),
+                            std::time::Duration::from_millis(watch_interval_ms),
+                        )
+                    })
+                } else {
+                    None
+                };
+                let handle = spawn_webdav_server(vfs.clone(), config).await?;
+                global_vfs_metrics()
+                    .mounts_active
+                    .fetch_add(1, Ordering::Relaxed);
+                print_webdav_mount_banner(
+                    &handle.base_url(),
+                    handle.exec_token(),
+                    mount_target.as_deref(),
+                    vfs.node_count(),
+                );
+                #[cfg(unix)]
+                {
+                    let mut sigterm =
+                        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                            .map_err(|e| format!("Failed installing SIGTERM handler: {e}"))?;
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => {}
+                        _ = sigterm.recv() => {}
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = tokio::signal::ctrl_c().await;
+                }
+                handle.shutdown().await;
+                vfs.clear_handles();
+                if let Some(h) = remote_watcher {
+                    h.abort();
+                }
+                if let Some(h) = invalidator {
+                    h.abort();
+                }
+                global_vfs_metrics()
+                    .mounts_active
+                    .fetch_sub(1, Ordering::Relaxed);
+                Ok(0)
+            }
             other => Err(format!(
                 "Unknown `omni fs` subcommand '{other}'. Run `omni fs --help` for usage."
             )),
@@ -540,37 +843,170 @@ fn export_vfs_tree<'a>(
     })
 }
 
+/// Parses `serve-webdav`-specific flags (`--port <u16>`, `--mount <dir|drive>`, `--no-exec`).
+pub fn parse_webdav_flags(rest: &[String]) -> Result<(u16, Option<String>, bool), String> {
+    let mut port: u16 = 0;
+    let mut mount_target: Option<String> = None;
+    let mut enable_exec = true;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--port" => {
+                if i + 1 >= rest.len() {
+                    return Err("Missing port number after '--port'".to_string());
+                }
+                port = rest[i + 1]
+                    .parse::<u16>()
+                    .map_err(|_| format!("Invalid --port value '{}'", rest[i + 1]))?;
+                i += 2;
+            }
+            other if other.starts_with("--port=") => {
+                let raw = other.strip_prefix("--port=").unwrap_or("");
+                port = raw
+                    .parse::<u16>()
+                    .map_err(|_| format!("Invalid --port value '{raw}'"))?;
+                i += 1;
+            }
+            "--mount" => {
+                if i + 1 >= rest.len() {
+                    return Err("Missing target after '--mount'".to_string());
+                }
+                mount_target = Some(rest[i + 1].clone());
+                i += 2;
+            }
+            other if other.starts_with("--mount=") => {
+                let raw = other.strip_prefix("--mount=").unwrap_or("");
+                if raw.is_empty() {
+                    return Err("Missing target after '--mount='".to_string());
+                }
+                mount_target = Some(raw.to_string());
+                i += 1;
+            }
+            "--no-exec" => {
+                enable_exec = false;
+                i += 1;
+            }
+            other if other.starts_with('-') => {
+                return Err(format!(
+                    "Unknown option '{other}' for `omni fs serve-webdav`. Run `omni fs --help` for usage."
+                ));
+            }
+            other if mount_target.is_none() => {
+                mount_target = Some(other.to_string());
+                i += 1;
+            }
+            _ => {
+                i += 1;
+            }
+        }
+    }
+    Ok((port, mount_target, enable_exec))
+}
+
+/// Parses `--watch-catalog` and `--watch-interval-ms <N>` flags shared by `omni mount`, `omni virtiofs`, and `omni fs serve-webdav`.
+pub fn parse_watch_flags(rest: &[String]) -> Result<(bool, u64, Vec<String>), String> {
+    let mut watch_catalog = false;
+    let mut watch_interval_ms: u64 = 5_000;
+    let mut remaining = Vec::new();
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--watch-catalog" => {
+                watch_catalog = true;
+                i += 1;
+            }
+            "--watch-interval-ms" => {
+                if i + 1 >= rest.len() {
+                    return Err(
+                        "Missing milliseconds value after '--watch-interval-ms'".to_string()
+                    );
+                }
+                let parsed = rest[i + 1]
+                    .parse::<u64>()
+                    .map_err(|_| format!("Invalid --watch-interval-ms value '{}'", rest[i + 1]))?;
+                if parsed == 0 {
+                    return Err("Invalid --watch-interval-ms value '0': must be > 0".to_string());
+                }
+                watch_interval_ms = parsed.max(100);
+                i += 2;
+            }
+            other if other.starts_with("--watch-interval-ms=") => {
+                let raw = other.strip_prefix("--watch-interval-ms=").unwrap_or("");
+                let parsed = raw
+                    .parse::<u64>()
+                    .map_err(|_| format!("Invalid --watch-interval-ms value '{raw}'"))?;
+                if parsed == 0 {
+                    return Err("Invalid --watch-interval-ms value '0': must be > 0".to_string());
+                }
+                watch_interval_ms = parsed.max(100);
+                i += 1;
+            }
+            _ => {
+                remaining.push(rest[i].clone());
+                i += 1;
+            }
+        }
+    }
+    Ok((watch_catalog, watch_interval_ms, remaining))
+}
+
 /// Dispatches `omni mount <mountpoint> [...]` (default policy: `require-approval`).
 pub fn run_vfs_mount(args: &[String]) -> i32 {
-    let (flags, rest) = parse_common_flags(args);
+    let (flags, rest_raw) = parse_common_flags(args);
+    let (watch_catalog, watch_interval_ms, rest) = match parse_watch_flags(&rest_raw) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            eprintln!("[!] {e}");
+            return 2;
+        }
+    };
     let mountpoint = match rest.iter().find(|a| !a.starts_with('-')) {
         Some(p) => PathBuf::from(p),
         None => {
-            eprintln!("Usage: omni mount <mountpoint> [--group <slug> | --service <name> | --proxy | --url <url>] [--mutation-policy deny|approve|allow] [--allow-other]");
+            eprintln!("Usage: omni mount <mountpoint> [--group <slug> | --service <name> | --proxy | --url <url>] [--mutation-policy deny|approve|allow] [--allow-other] [--watch-catalog] [--watch-interval-ms <N>]");
             return 2;
         }
     };
     let allow_other = rest.iter().any(|a| a == "--allow-other");
-    let (backend, ctx_opt) = match build_backend(&flags, VfsMutationPolicy::RequireApproval) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("[!] {e}");
-            return 1;
-        }
-    };
+    let (backend, ctx_opt, http_opt) =
+        match build_backend(&flags, VfsMutationPolicy::RequireApproval) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("[!] {e}");
+                return 1;
+            }
+        };
     let helper = helper_executable_path();
 
     #[cfg(feature = "vfs-fuse")]
     {
         let res = run_async(async move {
             let vfs = Vfs::mount(vec![backend], &helper, None).await?;
-            let _invalidator = ctx_opt.map(|ctx| spawn_event_bus_invalidator(ctx, vfs.clone()));
+            let invalidator =
+                ctx_opt.map(|ctx| spawn_event_bus_invalidator(ctx, vfs.clone(), watch_catalog));
+            let remote_watcher = if watch_catalog {
+                http_opt.map(|http| {
+                    spawn_remote_catalog_watcher(
+                        http,
+                        vfs.clone(),
+                        std::time::Duration::from_millis(watch_interval_ms),
+                    )
+                })
+            } else {
+                None
+            };
             global_vfs_metrics()
                 .mounts_active
                 .fetch_add(1, Ordering::Relaxed);
             let mut opts = omni_fusefs::FuseMountOptions::new(mountpoint);
             opts.allow_other = allow_other;
             let result = omni_fusefs::mount_and_serve(vfs, opts).await;
+            if let Some(h) = remote_watcher {
+                h.abort();
+            }
+            if let Some(h) = invalidator {
+                h.abort();
+            }
             global_vfs_metrics()
                 .mounts_active
                 .fetch_sub(1, Ordering::Relaxed);
@@ -586,7 +1022,18 @@ pub fn run_vfs_mount(args: &[String]) -> i32 {
     }
     #[cfg(not(feature = "vfs-fuse"))]
     {
-        let _ = (mountpoint, allow_other, backend, ctx_opt, helper);
+        let _ = (
+            mountpoint,
+            allow_other,
+            watch_catalog,
+            watch_interval_ms,
+            backend,
+            ctx_opt,
+            http_opt,
+            helper,
+            spawn_event_bus_invalidator,
+            spawn_remote_catalog_watcher,
+        );
         eprintln!("[!] `omni mount` requires building with `--features vfs-fuse` (Linux only). Use `omni fs` on Windows/macOS.");
         1
     }
@@ -594,7 +1041,14 @@ pub fn run_vfs_mount(args: &[String]) -> i32 {
 
 /// Dispatches `omni virtiofs <socket_path> [...]` (default policy: `deny`).
 pub fn run_vfs_virtiofs(args: &[String]) -> i32 {
-    let (flags, rest) = parse_common_flags(args);
+    let (flags, rest_raw) = parse_common_flags(args);
+    let (watch_catalog, watch_interval_ms, rest) = match parse_watch_flags(&rest_raw) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            eprintln!("[!] {e}");
+            return 2;
+        }
+    };
     let mut socket_path: Option<PathBuf> = None;
     let mut tag = "omni-mcp".to_string();
     let mut i = 0;
@@ -616,11 +1070,11 @@ pub fn run_vfs_virtiofs(args: &[String]) -> i32 {
     let socket_path = match socket_path {
         Some(p) => p,
         None => {
-            eprintln!("Usage: omni virtiofs <socket_path> [--tag <tag>] [--group <slug> | --service <name> | --proxy | --url <url>] [--mutation-policy deny|approve|allow]");
+            eprintln!("Usage: omni virtiofs <socket_path> [--tag <tag>] [--group <slug> | --service <name> | --proxy | --url <url>] [--mutation-policy deny|approve|allow] [--watch-catalog] [--watch-interval-ms <N>]");
             return 2;
         }
     };
-    let (backend, ctx_opt) = match build_backend(&flags, VfsMutationPolicy::Deny) {
+    let (backend, ctx_opt, http_opt) = match build_backend(&flags, VfsMutationPolicy::Deny) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("[!] {e}");
@@ -634,17 +1088,42 @@ pub fn run_vfs_virtiofs(args: &[String]) -> i32 {
         let res = run_async(async move {
             let mut opts = omni_virtiofs::VirtioFsOptions::new(socket_path);
             opts.tag = tag;
-            let cfg = crate::config::OmniConfig::from_env();
+            let max_open_handles = std::env::var("OMNI_VFS_MAX_OPEN_HANDLES")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1024);
+            let max_snapshot_bytes = std::env::var("OMNI_VFS_MAX_SNAPSHOT_BYTES")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(64 * 1024 * 1024);
             let limits = OpenLimits {
-                handles: cfg.vfs_max_open_handles,
-                snapshot_bytes: cfg.vfs_max_snapshot_bytes,
+                handles: max_open_handles,
+                snapshot_bytes: max_snapshot_bytes,
             };
             let vfs = Vfs::mount(vec![backend], &helper, Some(limits)).await?;
-            let _invalidator = ctx_opt.map(|ctx| spawn_event_bus_invalidator(ctx, vfs.clone()));
+            let invalidator =
+                ctx_opt.map(|ctx| spawn_event_bus_invalidator(ctx, vfs.clone(), watch_catalog));
+            let remote_watcher = if watch_catalog {
+                http_opt.map(|http| {
+                    spawn_remote_catalog_watcher(
+                        http,
+                        vfs.clone(),
+                        std::time::Duration::from_millis(watch_interval_ms),
+                    )
+                })
+            } else {
+                None
+            };
             global_vfs_metrics()
                 .mounts_active
                 .fetch_add(1, Ordering::Relaxed);
             let result = omni_virtiofs::serve_vhost_user(vfs, opts).await;
+            if let Some(h) = remote_watcher {
+                h.abort();
+            }
+            if let Some(h) = invalidator {
+                h.abort();
+            }
             global_vfs_metrics()
                 .mounts_active
                 .fetch_sub(1, Ordering::Relaxed);
@@ -660,7 +1139,18 @@ pub fn run_vfs_virtiofs(args: &[String]) -> i32 {
     }
     #[cfg(not(feature = "vfs-virtiofs"))]
     {
-        let _ = (socket_path, tag, backend, ctx_opt, helper);
+        let _ = (
+            socket_path,
+            tag,
+            watch_catalog,
+            watch_interval_ms,
+            backend,
+            ctx_opt,
+            http_opt,
+            helper,
+            spawn_event_bus_invalidator,
+            spawn_remote_catalog_watcher,
+        );
         let _ = OpenLimits {
             handles: 0,
             snapshot_bytes: 0,

@@ -74,6 +74,7 @@ pub struct MCPRegistry {
     inner: Arc<RwLock<RegistryInner>>,
     store: Option<Arc<dyn RegistryStorageBackend>>,
     reload_counter: Arc<AtomicU64>,
+    pub wasm_hooks: crate::data_plane::WasmPolicyHookRegistry,
 }
 
 impl Default for MCPRegistry {
@@ -148,6 +149,7 @@ impl MCPRegistry {
             })),
             store: backend,
             reload_counter: Arc::new(AtomicU64::new(0)),
+            wasm_hooks: crate::data_plane::WasmPolicyHookRegistry::from_env(),
         }
     }
 

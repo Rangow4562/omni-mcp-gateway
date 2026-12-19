@@ -29,6 +29,7 @@ const MAX_WASM_LOG_BYTES: usize = 256 * 1024;
 const MAX_WASM_TOOL_CALLS_PER_EXEC: usize = 32;
 
 thread_local! {
+    #[allow(clippy::missing_const_for_thread_local)]
     static WASM_EXEC_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -650,6 +651,21 @@ impl WasmSandboxExecutor {
             },
         );
 
+        // Wasm Guest ABI v3 (v7.5.0): `omni::now_epoch_ms() -> i64`
+        let _ = linker.func_wrap(
+            "omni",
+            "now_epoch_ms",
+            |mut caller: Caller<'_, WasmHostState>| -> i64 {
+                if let Ok(rem) = caller.get_fuel() {
+                    let _ = caller.set_fuel(rem.saturating_sub(20));
+                }
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0)
+            },
+        );
+
         linker
     }
 
@@ -837,6 +853,47 @@ impl WasmSandboxExecutor {
         attached_files: Vec<WasmAttachedFile>,
         file_committer: Option<WasmFileCommitter>,
         cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+    ) -> CodeOutput {
+        self.execute_wasm_abi_inner(
+            wasm_bytes,
+            input_json,
+            tool_callback,
+            attached_files,
+            file_committer,
+            cancel_flag,
+            true,
+        )
+    }
+
+    /// Wasm Guest ABI v3 (`v7.5.0`): pure side-effect-free data-plane policy/middleware hook
+    /// execution (`tool_callback: None`, empty `attached_files`, `file_committer: None`,
+    /// exposing `omni::now_epoch_ms()` and reusing the compiled-module SHA-256 LRU cache).
+    pub fn execute_wasm_abi_v3_policy(
+        &self,
+        wasm_bytes: &[u8],
+        envelope_json: &JsonValue,
+    ) -> CodeOutput {
+        self.execute_wasm_abi_inner(
+            wasm_bytes,
+            envelope_json,
+            None,
+            Vec::new(),
+            None,
+            None,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn execute_wasm_abi_inner(
+        &self,
+        wasm_bytes: &[u8],
+        input_json: &JsonValue,
+        tool_callback: Option<WasmToolCallback>,
+        attached_files: Vec<WasmAttachedFile>,
+        file_committer: Option<WasmFileCommitter>,
+        cancel_flag: Option<Arc<std::sync::atomic::AtomicBool>>,
+        redact_output: bool,
     ) -> CodeOutput {
         if let Some(ref flag) = cancel_flag {
             if flag.load(Ordering::Relaxed) {
@@ -1119,7 +1176,11 @@ impl WasmSandboxExecutor {
             JsonValue::parse(&out_str).unwrap_or_else(|_| JsonValue::Str(out_str.into_owned()))
         };
 
-        let mut redacted_result = PIIRedactor::redact_payload(&result_val);
+        let mut redacted_result = if redact_output {
+            PIIRedactor::redact_payload(&result_val)
+        } else {
+            result_val
+        };
         let committed = store.data().committed_artifacts.clone();
         if !committed.is_empty() {
             let public_base = crate::config::get_config().public_base_url;

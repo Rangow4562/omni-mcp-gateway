@@ -1,4 +1,13 @@
-# Azure AKS preset — Azure Blob Storage backend
+# Azure AKS preset — Keyless Entra Workload Identity + Azure Blob Storage backend
+serviceAccount:
+  create: true
+  annotations:
+    # Azure AKS Workload Identity Federation (Entra ID OIDC)
+    azure.workload.identity/client-id: "00000000-0000-0000-0000-000000000000"
+
+workloadIdentity:
+  azureUseLabel: true
+
 gateway:
   publicBaseUrl: "https://mcp.azure.example.com"
   enableFileUploadsExtension: true

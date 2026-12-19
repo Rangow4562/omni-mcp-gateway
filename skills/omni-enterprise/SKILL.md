@@ -1,9 +1,9 @@
 ---
 name: omni-enterprise
-description: Deploy, govern, and operate OmniMCP v7.1.0 in enterprise environments with remote Streamable HTTP, OMNI_REQUIRE_MCP_AUTH, OIDC/JWKS + RFC 9728 path-scoped discovery, EMA/ID-JAG (RFC 7523), opt-in builtin-oauth-as, RBAC, Tool Group isolation, POSIX VFS (FUSE3 / virtio-fs / omni fs), Postgres HA, Multi-Cloud File Blobs, Wasm ABI v2, OTLP tracing, Token Savings ROI telemetry, and Merkle audit verification.
+description: Deploy, govern, and operate OmniMCP v7.5.0 in enterprise environments with remote Streamable HTTP, OMNI_REQUIRE_MCP_AUTH, OIDC/JWKS + RFC 9728 path-scoped discovery, EMA/ID-JAG (RFC 7523), opt-in builtin-oauth-as, RBAC, Tool Group isolation, POSIX VFS (FUSE3 / virtio-fs / WebDAV / omni fs), Postgres HA, Keyless Multi-Cloud Workload Identity (EKS/GKE/AKS), Wasm ABI v3 policy hooks, Git/OCI skill sync, OTLP tracing, Token Savings ROI telemetry, and Merkle audit verification.
 ---
 
-# OmniMCP Enterprise Operations & Governance Skill (`v7.1.0`)
+# OmniMCP Enterprise Operations & Governance Skill (`v7.5.0`)
 
 Use this skill when deploying, securing, or distributing OmniMCP across enterprise teams and coding-agent fleets.
 
@@ -21,7 +21,7 @@ When binding to a non-loopback interface (`OMNI_HOST=0.0.0.0`):
 - `Agent` (lowest): MCP execution (`/omni/mcp`, `/groups/<slug>/mcp`), `/api/v1/servers`, `/api/v1/groups`, `/api/v1/vfs/tree`, `/api/v1/skills` (GET), `/api/v1/plugin/manifest` (GET), `/api/v1/codemode/eval`.
 - `Operator`: Observability (`/api/v1/traces`, `/api/v1/audit`, `/api/v1/audit/verify`, `/api/v1/tasks` GET).
 - `Approver`: HITL approvals & elicitation (`/api/v1/codemode/resume`, `/api/v1/callbacks/*`, `/api/v1/tasks/*` POST). Separation of Duties enforces that the approver must differ from the initiating actor.
-- `Admin`: Registry mutations, external server onboarding, skill publishing/deletion, Wasm tool registration.
+- `Admin`: Registry mutations, external server onboarding, skill publishing/deletion, Git/OCI skill sync sources (`/api/v1/skills/sources`), Wasm tool registration, and Wasm ABI v3 policy hooks (`/api/v1/wasm-hooks`).
 
 ## 2. Tool Group Isolation
 
@@ -58,8 +58,9 @@ Both transports enforce identical isolation across `tools/list`, `tools/call`, `
 ## 4. High Availability, Storage, Blobs, Telemetry & Audit
 
 - **PostgreSQL HA**: Set `OMNI_STORAGE_BACKEND=postgres`, `OMNI_DATABASE_URL`, and `OMNI_PG_POOL_SIZE` (default `8`). Multi-pod convergence runs over `PgWirePool` + `LISTEN/NOTIFY` (`omni_registry_changed`, `omni_task_changed`).
-- **Multi-Cloud File Blobs**: `OMNI_FILE_STORAGE_BACKEND=local|s3|gcs|azure|postgres|http`.
-- **Wasm Guest ABI v2**: Register zero-trust Wasm tools via `omni wasm register` with deterministic fuel limits.
+- **Multi-Cloud File Blobs & Keyless Workload Identity**: `OMNI_FILE_STORAGE_BACKEND=local|s3|gcs|azure|postgres|http` with automatic EKS Pod Identity / IRSA, GKE Workload Identity, and AKS Workload Identity token refresh.
+- **Wasm Guest ABI v2 & v3 Policy Hooks**: Register zero-trust Wasm tools via `omni wasm register` and `PreToolCall`/`PostToolResult` data-plane policy hooks via `/api/v1/wasm-hooks` with deterministic fuel & memory limits.
+- **Automated Git & OCI v1.1 Skill Sync**: Configure `OMNI_SKILL_SYNC_SOURCES` or `/api/v1/skills/sources` for periodic digest-verified skill synchronization.
 - **Observability & Audit**: Configure `OMNI_OTLP_ENDPOINT` for W3C Trace Context spans and verify tamper-evident logs via `GET /api/v1/audit/verify` (SHA-256 Merkle chain).
 
 See `references/enterprise-env.md` for the complete environment variable matrix.

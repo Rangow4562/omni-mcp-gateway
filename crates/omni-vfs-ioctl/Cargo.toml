@@ -1,6 +1,6 @@
 [package]
 name = "omni-vfs-ioctl"
-version = "7.1.0"
+version = "7.5.0"
 edition = "2021"
 license = "Apache-2.0"
 description = "Linux ioctl tool-invocation bridge and standalone omni-fs-helper binary for OmniMCP VFS"
@@ -11,6 +11,9 @@ tokio = { version = "1", features = ["sync", "time"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
 
 [[bin]]
 name = "omni-fs-helper"

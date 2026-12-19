@@ -17,9 +17,9 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -98,8 +98,8 @@ pub struct Attr {
     pub modified: SystemTime,
 }
 
-pub struct DirEntry<'a> {
-    pub name: &'a str,
+pub struct DirEntry {
+    pub name: String,
     pub ino: u64,
     pub kind: FileKind,
     pub next_offset: usize,
@@ -218,13 +218,17 @@ struct MountedBackend {
     cache: Cache,
 }
 
-/// A frozen MCP namespace with live backends, cached resource reads, and open handles.
+/// A live MCP namespace with hot-reloadable lossless catalog tree, cached resource reads, and open handles.
 pub struct Vfs {
-    tree: Tree,
+    tree: RwLock<Arc<Tree>>,
     backends: Vec<MountedBackend>,
+    helper: PathBuf,
     handles: Mutex<Handles>,
     open_budget: Option<OpenBudget>,
     next: AtomicU64,
+    next_ino: AtomicU64,
+    generation: AtomicU64,
+    reload_lock: tokio::sync::Mutex<()>,
     mounted: SystemTime,
 }
 
@@ -305,6 +309,35 @@ impl Vfs {
             None
         };
 
+        let tree = Self::build_catalog_tree(&backends, helper).await?;
+        let next_ino = tree.max_ino().saturating_add(1);
+
+        let mounted_backends = backends
+            .into_iter()
+            .map(|backend| MountedBackend {
+                backend,
+                cache: Cache::default(),
+            })
+            .collect();
+
+        Ok(Arc::new(Self {
+            tree: RwLock::new(Arc::new(tree)),
+            backends: mounted_backends,
+            helper: helper.to_path_buf(),
+            handles: Mutex::default(),
+            open_budget,
+            next: AtomicU64::new(1),
+            next_ino: AtomicU64::new(next_ino),
+            generation: AtomicU64::new(1),
+            reload_lock: tokio::sync::Mutex::new(()),
+            mounted: SystemTime::now(),
+        }))
+    }
+
+    async fn build_catalog_tree(
+        backends: &[Arc<dyn VfsBackend>],
+        helper: &Path,
+    ) -> Result<Tree, String> {
         let named = backends.len() > 1;
         let mut path_sets = Paths::for_mount(backends.len(), named)?;
         let mut built_trees = Vec::with_capacity(backends.len());
@@ -328,27 +361,56 @@ impl Vfs {
             built_trees.into_iter().next().unwrap().1
         };
         tree.add_search(helper)?;
+        Ok(tree)
+    }
 
-        let mounted_backends = backends
-            .into_iter()
-            .map(|backend| MountedBackend {
-                backend,
-                cache: Cache::default(),
-            })
-            .collect();
+    fn tree_snapshot(&self) -> Arc<Tree> {
+        self.tree.read().unwrap().clone()
+    }
 
-        Ok(Arc::new(Self {
-            tree,
-            backends: mounted_backends,
-            handles: Mutex::default(),
-            open_budget,
-            next: AtomicU64::new(1),
-            mounted: SystemTime::now(),
-        }))
+    /// Returns the monotonic catalog generation counter (starts at `1` on initial mount
+    /// and increments by `1` on each successful [`Vfs::reload`]).
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Rediscovers catalogs from all mounted backends, remaps inodes against the current tree
+    /// outside the write lock (preserving stable inodes for unchanged `(path, kind)` nodes),
+    /// swaps the active tree atomically, clears resource caches, and increments `generation`.
+    pub async fn reload(&self) -> Result<u64, String> {
+        let _reload_guard = self.reload_lock.lock().await;
+        let backends: Vec<Arc<dyn VfsBackend>> =
+            self.backends.iter().map(|b| b.backend.clone()).collect();
+        let mut new_tree = Self::build_catalog_tree(&backends, &self.helper).await?;
+        let old_tree = self.tree_snapshot();
+        new_tree.remap_inodes(&old_tree, &self.next_ino);
+        let new_arc = Arc::new(new_tree);
+        {
+            let mut guard = self.tree.write().unwrap();
+            *guard = new_arc.clone();
+        }
+        {
+            let mut handles = self.handles.lock().unwrap();
+            let mut removed_mime_bytes = 0usize;
+            handles.observed.retain(|&ino, entry| {
+                let keep = new_arc.node(ino).is_some();
+                if !keep {
+                    removed_mime_bytes = removed_mime_bytes
+                        .saturating_add(entry.mime.as_ref().map_or(0, String::capacity));
+                }
+                keep
+            });
+            handles.observed_mime_bytes = handles
+                .observed_mime_bytes
+                .saturating_sub(removed_mime_bytes);
+        }
+        self.clear_all_caches();
+        let new_gen = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        Ok(new_gen)
     }
 
     pub fn node_count(&self) -> usize {
-        self.tree.node_count()
+        self.tree_snapshot().node_count()
     }
 
     pub fn invalidate_uri(&self, uri: &str) {
@@ -363,14 +425,11 @@ impl Vfs {
         }
     }
 
-    fn node(&self, ino: u64) -> Result<&Node, FsError> {
-        self.tree.node(ino).ok_or(FsError::NotFound)
-    }
-
     pub fn resolve_path(&self, raw_path: &str) -> Result<u64, FsError> {
+        let tree = self.tree_snapshot();
         let mut ino = ROOT;
         for part in raw_path.split('/').filter(|s| !s.is_empty() && *s != ".") {
-            let node = self.node(ino)?;
+            let node = tree.node(ino).ok_or(FsError::NotFound)?;
             if FileKind::of(node) != FileKind::Directory {
                 return Err(FsError::NotDirectory);
             }
@@ -384,7 +443,8 @@ impl Vfs {
     }
 
     pub fn lookup(&self, parent: u64, name: &OsStr) -> Result<Attr, FsError> {
-        let dir = self.node(parent)?;
+        let tree = self.tree_snapshot();
+        let dir = tree.node(parent).ok_or(FsError::NotFound)?;
         if FileKind::of(dir) != FileKind::Directory {
             return Err(FsError::NotDirectory);
         }
@@ -394,11 +454,16 @@ impl Vfs {
             Some(name) => dir.child(name).ok_or(FsError::NotFound)?,
             None => return Err(FsError::NotFound),
         };
-        self.attr(ino, None)
+        self.attr_in_tree(&tree, ino, None)
     }
 
     pub fn attr(&self, ino: u64, fh: Option<u64>) -> Result<Attr, FsError> {
-        let node = self.node(ino)?;
+        let tree = self.tree_snapshot();
+        self.attr_in_tree(&tree, ino, fh)
+    }
+
+    fn attr_in_tree(&self, tree: &Tree, ino: u64, fh: Option<u64>) -> Result<Attr, FsError> {
+        let node = tree.node(ino).ok_or(FsError::NotFound)?;
         let (perm, size, modified) = match &node.entry.kind {
             Kind::Directory => (0o500, 0, self.mounted),
             Kind::Tool(tool) => (0o500, tool.script.len() as u64, self.mounted),
@@ -434,31 +499,38 @@ impl Vfs {
         &self,
         ino: u64,
         offset: usize,
-    ) -> Result<impl Iterator<Item = DirEntry<'_>>, FsError> {
-        let dir = self.node(ino)?;
+    ) -> Result<impl Iterator<Item = DirEntry>, FsError> {
+        let tree = self.tree_snapshot();
+        let dir = tree.node(ino).ok_or(FsError::NotFound)?;
         if FileKind::of(dir) != FileKind::Directory {
             return Err(FsError::NotDirectory);
         }
-        Ok([(".", ino), ("..", dir.parent)]
+        let entries: Vec<DirEntry> = [(".".to_string(), ino), ("..".to_string(), dir.parent)]
             .into_iter()
             .skip(offset)
             .chain(
                 dir.children
                     .iter()
                     .skip(offset.saturating_sub(2))
-                    .map(|(name, child)| (name.as_str(), *child)),
+                    .map(|(name, child)| (name.clone(), *child)),
             )
             .enumerate()
-            .map(move |(index, (name, ino))| DirEntry {
-                name,
-                ino,
-                kind: FileKind::of(self.tree.node(ino).unwrap()),
-                next_offset: offset + index + 1,
-            }))
+            .filter_map(|(index, (name, child_ino))| {
+                let kind = FileKind::of(tree.node(child_ino)?);
+                Some(DirEntry {
+                    name,
+                    ino: child_ino,
+                    kind,
+                    next_offset: offset + index + 1,
+                })
+            })
+            .collect();
+        Ok(entries.into_iter())
     }
 
     pub async fn open(&self, ino: u64) -> Result<Opened, FsError> {
-        let node = self.node(ino)?;
+        let tree = self.tree_snapshot();
+        let node = tree.node(ino).ok_or(FsError::NotFound)?;
         if matches!(node.entry.kind, Kind::Directory) {
             return Err(FsError::IsDirectory);
         }
@@ -572,8 +644,9 @@ impl Vfs {
         drop(open);
     }
 
-    pub fn getxattr(&self, ino: u64, name: &OsStr) -> Result<Cow<'_, [u8]>, FsError> {
-        let node = self.node(ino)?;
+    pub fn getxattr(&self, ino: u64, name: &OsStr) -> Result<Cow<'static, [u8]>, FsError> {
+        let tree = self.tree_snapshot();
+        let node = tree.node(ino).ok_or(FsError::NotFound)?;
         if name == MIME {
             if let Some(mime) = self
                 .handles
@@ -588,12 +661,13 @@ impl Vfs {
         }
         name.to_str()
             .and_then(|name| node.entry.attrs.get(name))
-            .map(|bytes| Cow::Borrowed(bytes.as_slice()))
+            .map(|bytes| Cow::Owned(bytes.clone()))
             .ok_or(FsError::NoAttribute)
     }
 
     pub fn listxattr(&self, ino: u64) -> Result<Vec<&'static str>, FsError> {
-        let node = self.node(ino)?;
+        let tree = self.tree_snapshot();
+        let node = tree.node(ino).ok_or(FsError::NotFound)?;
         let mut names: Vec<_> = node.entry.attrs.keys().copied().collect();
         if !node.entry.attrs.contains_key(MIME) {
             let has_observed_mime = self
@@ -612,8 +686,9 @@ impl Vfs {
     }
 
     pub fn validate_tool(&self, ino: u64, fh: u64) -> Result<(), FsError> {
+        let tree = self.tree_snapshot();
         if !matches!(
-            self.tree.node(ino).map(|node| &node.entry.kind),
+            tree.node(ino).map(|node| &node.entry.kind),
             Some(Kind::Tool(_))
         ) {
             return Err(FsError::NotTool);
@@ -648,12 +723,23 @@ impl Vfs {
         timeout: Option<Duration>,
         projection: Option<Vec<String>>,
     ) -> Result<ToolOutput, FsError> {
-        self.validate_tool(ino, fh)?;
-        let node = self.node(ino)?;
+        let tree = self.tree_snapshot();
+        let node = tree.node(ino).ok_or(FsError::NotTool)?;
         let tool = match &node.entry.kind {
             Kind::Tool(t) => t,
             _ => return Err(FsError::NotTool),
         };
+        {
+            let handles = self.handles.lock().unwrap();
+            let valid = handles
+                .open
+                .get(&fh)
+                .map(|file| file.ino == ino)
+                .unwrap_or(false);
+            if !valid {
+                return Err(FsError::BadHandle);
+            }
+        }
         let backend = &self.backends[node.server];
         let req = ToolCallRequest {
             name: tool.name.clone(),
@@ -732,23 +818,21 @@ impl Vfs {
         }
         let needle = query.to_lowercase();
         let mut matches = Vec::new();
-        let root = self
-            .tree
-            .node(ROOT)
-            .ok_or_else(|| "missing root".to_string())?;
+        let tree = self.tree_snapshot();
+        let root = tree.node(ROOT).ok_or_else(|| "missing root".to_string())?;
         for ns in NAMESPACES {
             if let Some(filter) = namespace_filter {
                 if filter != ns {
                     continue;
                 }
             }
-            let Some(dir) = root.child(ns).and_then(|ino| self.tree.node(ino)) else {
+            let Some(dir) = root.child(ns).and_then(|ino| tree.node(ino)) else {
                 continue;
             };
             let mut stack = vec![(ns.to_string(), dir)];
             while let Some((prefix, node)) = stack.pop() {
                 for (name, child_ino) in &node.children {
-                    if let Some(child) = self.tree.node(*child_ino) {
+                    if let Some(child) = tree.node(*child_ino) {
                         let path = format!("{prefix}/{name}");
                         let mut hay = path.to_lowercase();
                         for attr_bytes in child.entry.attrs.values() {
@@ -776,11 +860,12 @@ impl Vfs {
 
     /// Renders the mounted VFS tree as a JSON structure (for `omni fs tree` and `GET /api/v1/vfs/tree`).
     pub fn tree_to_json(&self) -> JsonValue {
-        self.node_to_json(ROOT, "/")
+        let tree = self.tree_snapshot();
+        Self::node_to_json(&tree, ROOT, "/")
     }
 
-    fn node_to_json(&self, ino: u64, name: &str) -> JsonValue {
-        let Some(node) = self.tree.node(ino) else {
+    fn node_to_json(tree: &Tree, ino: u64, name: &str) -> JsonValue {
+        let Some(node) = tree.node(ino) else {
             return JsonValue::Null;
         };
         let kind = match &node.entry.kind {
@@ -814,7 +899,7 @@ impl Vfs {
             let children: Vec<JsonValue> = node
                 .children
                 .iter()
-                .map(|(child_name, child_ino)| self.node_to_json(*child_ino, child_name))
+                .map(|(child_name, child_ino)| Self::node_to_json(tree, *child_ino, child_name))
                 .collect();
             obj.insert("children", JsonValue::Array(children));
         }

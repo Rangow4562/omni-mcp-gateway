@@ -1,9 +1,9 @@
-//! Automated CI Drift Guards for OmniMCP v7.1.0:
+//! Automated CI Drift Guards for OmniMCP v7.5.0:
 //! 1. OpenAPI 3.1.0 `/api/v1/*` routes documented in `README.md`
 //! 2. REA Claim Audit cited source/test files exist in the repository
 //! 3. Static `skills.sh` safety linter over `skills/**/*.{md,ts}`
 //! 4. Cloud-agnostic Kubernetes Helm chart & Any-IdP overlay validation
-//! 5. Atomic 12-file version lockstep (`7.1.0`)
+//! 5. Atomic 12-file version lockstep (`7.5.0`)
 
 use omni_mcp::config::OmniConfig;
 use omni_mcp::json::JsonValue;
@@ -122,6 +122,7 @@ fn drift_guard_helm_chart_and_k8s_overlays_structure() {
         "deploy/helm/omni-mcp/values-azure-aks.yaml",
         "deploy/helm/omni-mcp/values-self-hosted.yaml",
         "deploy/helm/omni-mcp/templates/deployment.yaml",
+        "deploy/helm/omni-mcp/templates/serviceaccount.yaml",
         "deploy/helm/omni-mcp/templates/service.yaml",
         "deploy/helm/omni-mcp/templates/ingress.yaml",
         "deploy/helm/omni-mcp/templates/hpa.yaml",
@@ -137,8 +138,8 @@ fn drift_guard_helm_chart_and_k8s_overlays_structure() {
     }
 
     let chart = fs::read_to_string("deploy/helm/omni-mcp/Chart.yaml").unwrap();
-    assert!(chart.contains("version: 7.1.0"));
-    assert!(chart.contains("appVersion: \"7.1.0\""));
+    assert!(chart.contains("version: 7.5.0"));
+    assert!(chart.contains("appVersion: \"7.5.0\""));
 
     let deploy_tpl = fs::read_to_string("deploy/helm/omni-mcp/templates/deployment.yaml").unwrap();
     for probe in [
@@ -166,7 +167,7 @@ fn drift_guard_helm_chart_and_k8s_overlays_structure() {
 #[test]
 fn drift_guard_atomic_12_file_version_lockstep() {
     let version = env!("CARGO_PKG_VERSION");
-    assert_eq!(version, "7.1.0");
+    assert_eq!(version, "7.5.0");
 
     let json_manifests = [
         "package.json",
@@ -213,8 +214,8 @@ fn drift_guard_atomic_12_file_version_lockstep() {
 
     let cargo_lock = fs::read_to_string("Cargo.lock").expect("Cargo.lock must exist");
     assert!(
-        cargo_lock.contains("name = \"omni-mcp\"\nversion = \"7.1.0\"")
-            || cargo_lock.contains("name = \"omni-mcp\"\r\nversion = \"7.1.0\""),
+        cargo_lock.contains("name = \"omni-mcp\"\nversion = \"7.5.0\"")
+            || cargo_lock.contains("name = \"omni-mcp\"\r\nversion = \"7.5.0\""),
         "Cargo.lock version drift for omni-mcp"
     );
 

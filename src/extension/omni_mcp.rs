@@ -30,7 +30,9 @@ use crate::models::{
     MISSING_REQUIRED_CLIENT_CAPABILITY, OUTBOUND_BLOCKED, SAGA_COMPENSATED,
     SCHEMA_PREFLIGHT_FAILED, TIMEOUT, TOOL_DISABLED, UNAUTHORIZED, UNSUPPORTED_PROTOCOL_VERSION,
 };
+use crate::server::SubscriptionRegistry;
 use crate::storage::FileBlobStore;
+use std::sync::Arc;
 
 pub fn apply_sampling_elicitation_policy(
     req_id: JsonValue,
@@ -80,6 +82,7 @@ pub struct OmniMCPServer {
     pub skills: SkillEngine,
     pub task_manager: TaskManager,
     pub file_store: FileBlobStore,
+    pub subscriptions: Arc<SubscriptionRegistry>,
 }
 
 impl OmniMCPServer {
@@ -100,6 +103,7 @@ impl OmniMCPServer {
             skills,
             task_manager,
             file_store,
+            subscriptions: Arc::new(SubscriptionRegistry::new()),
         }
     }
 
@@ -116,7 +120,13 @@ impl OmniMCPServer {
             skills,
             task_manager,
             file_store,
+            subscriptions: Arc::new(SubscriptionRegistry::new()),
         }
+    }
+
+    pub fn with_subscriptions(mut self, subscriptions: Arc<SubscriptionRegistry>) -> Self {
+        self.subscriptions = subscriptions;
+        self
     }
 
     pub fn omni_tools_spec() -> Vec<JsonValue> {
@@ -472,10 +482,110 @@ impl OmniMCPServer {
                 );
                 RPCResponse::ok(request.id.clone(), result)
             }
-            "subscriptions/listen" => RPCResponse::ok(
-                request.id.clone(),
-                json!({"status": "ok", "resultType": "complete"}),
-            ),
+            "resources/subscribe" => {
+                let uri = request
+                    .params
+                    .get("uri")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if uri.is_empty() {
+                    return RPCResponse::err(
+                        request.id.clone(),
+                        RPCError::new(
+                            INVALID_PARAMS,
+                            "Parameter 'uri' is required for resources/subscribe",
+                        ),
+                    );
+                }
+                let scope_key = if let Some(g) = group_slug {
+                    format!("group:{}", g)
+                } else if let Some(s) = server_scope {
+                    format!("service:{}", s)
+                } else {
+                    "global".to_string()
+                };
+                if let Err(msg) = self.subscriptions.try_subscribe(&scope_key, uri) {
+                    return RPCResponse::err(
+                        request.id.clone(),
+                        RPCError::new(INVALID_PARAMS, msg),
+                    );
+                }
+                RPCResponse::ok(
+                    request.id.clone(),
+                    json!({"subscribed": true, "uri": uri, "resultType": "complete"}),
+                )
+            }
+            "resources/unsubscribe" => {
+                let uri = request
+                    .params
+                    .get("uri")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .unwrap_or("");
+                if uri.is_empty() {
+                    return RPCResponse::err(
+                        request.id.clone(),
+                        RPCError::new(
+                            INVALID_PARAMS,
+                            "Parameter 'uri' is required for resources/unsubscribe",
+                        ),
+                    );
+                }
+                let scope_key = if let Some(g) = group_slug {
+                    format!("group:{}", g)
+                } else if let Some(s) = server_scope {
+                    format!("service:{}", s)
+                } else {
+                    "global".to_string()
+                };
+                self.subscriptions.unsubscribe(&scope_key, uri);
+                RPCResponse::ok(
+                    request.id.clone(),
+                    json!({"unsubscribed": true, "uri": uri, "resultType": "complete"}),
+                )
+            }
+            "subscriptions/listen" => {
+                let scope_key = if let Some(g) = group_slug {
+                    format!("group:{}", g)
+                } else if let Some(s) = server_scope {
+                    format!("service:{}", s)
+                } else {
+                    "global".to_string()
+                };
+                if let Some(uri) = request
+                    .params
+                    .get("uri")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Err(msg) = self.subscriptions.try_subscribe(&scope_key, uri) {
+                        return RPCResponse::err(
+                            request.id.clone(),
+                            RPCError::new(INVALID_PARAMS, msg),
+                        );
+                    }
+                }
+                if let Some(uris) = request.params.get("uris").and_then(|v| v.as_array()) {
+                    for u in uris.iter().filter_map(|v| v.as_str()) {
+                        let trimmed = u.trim();
+                        if !trimmed.is_empty() {
+                            if let Err(msg) = self.subscriptions.try_subscribe(&scope_key, trimmed)
+                            {
+                                return RPCResponse::err(
+                                    request.id.clone(),
+                                    RPCError::new(INVALID_PARAMS, msg),
+                                );
+                            }
+                        }
+                    }
+                }
+                RPCResponse::ok(
+                    request.id.clone(),
+                    json!({"status": "ok", "resultType": "complete"}),
+                )
+            }
             "initialize" => {
                 let client_ver = request
                     .params
@@ -1367,19 +1477,28 @@ impl OmniMCPServer {
                 server_scope: server_scope.map(String::from),
             };
             return match self.skills.read_skill_resource(uri, &scope) {
-                Ok((resolved_uri, mime, text)) => RPCResponse::ok(
-                    request.id.clone(),
-                    json!({
-                        "contents": [
-                            {
-                                "uri": resolved_uri,
-                                "mimeType": mime,
-                                "text": text
-                            }
-                        ],
-                        "resultType": "complete"
-                    }),
-                ),
+                Ok((resolved_uri, mime, payload, is_binary)) => {
+                    let content_item = if is_binary {
+                        json!({
+                            "uri": resolved_uri,
+                            "mimeType": mime,
+                            "blob": payload
+                        })
+                    } else {
+                        json!({
+                            "uri": resolved_uri,
+                            "mimeType": mime,
+                            "text": payload
+                        })
+                    };
+                    RPCResponse::ok(
+                        request.id.clone(),
+                        json!({
+                            "contents": [content_item],
+                            "resultType": "complete"
+                        }),
+                    )
+                }
                 Err(e) => RPCResponse::err(request.id.clone(), RPCError::new(INVALID_PARAMS, e)),
             };
         }

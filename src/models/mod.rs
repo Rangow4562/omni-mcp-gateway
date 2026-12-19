@@ -3,17 +3,17 @@ pub mod rpc;
 pub mod schema_validator;
 
 pub use entities::{
-    constant_time_eq, continuation_key, format_traceparent, gather_entropy, generate_span_id,
-    generate_trace_id, generate_ulid, is_elicitation_secret_key, parse_skill_frontmatter,
-    parse_traceparent, validate_skill_file_path, ActorType, ArgumentPolicyRule, ChangeOrigin,
-    CharterPolicy, CompletedMutationRecord, ConfigDiff, ElicitationPolicyRule,
-    ExternalPromptRecord, ExternalResourceRecord, FileBlobRecord, HistoryEntry, McpTaskRecord,
-    McpTaskStatus, MutationCompensationSpec, OAuthFlowRecord, OAuthTokenRecord,
-    PendingUpstreamCallback, ProtocolType, SagaCompensationRecord, SamplingElicitationPolicy,
-    SchemaSource, ServerHealth, ServerRecord, SessionMode, SkillFileEntry, SkillRecord,
-    SuspendedExecutionFrame, TenantQuotaPolicy, ToolGroupEntry, ToolGroupRecord, ToolRecord,
-    ToolStatus, TraceSpan, UpstreamPolicy, UpstreamTransportConfig, SKILL_MAX_FILES,
-    SKILL_MAX_TOTAL_BYTES,
+    constant_time_eq, continuation_key, decode_base64_standard, encode_base64_standard,
+    format_traceparent, gather_entropy, generate_span_id, generate_trace_id, generate_ulid,
+    is_elicitation_secret_key, parse_skill_frontmatter, parse_traceparent,
+    validate_skill_file_path, ActorType, ArgumentPolicyRule, ChangeOrigin, CharterPolicy,
+    CompletedMutationRecord, ConfigDiff, ElicitationPolicyRule, ExternalPromptRecord,
+    ExternalResourceRecord, FileBlobRecord, HistoryEntry, McpTaskRecord, McpTaskStatus,
+    MutationCompensationSpec, OAuthFlowRecord, OAuthTokenRecord, PendingUpstreamCallback,
+    ProtocolType, SagaCompensationRecord, SamplingElicitationPolicy, SchemaSource, ServerHealth,
+    ServerRecord, SessionMode, SkillFileEntry, SkillRecord, SuspendedExecutionFrame,
+    TenantQuotaPolicy, ToolGroupEntry, ToolGroupRecord, ToolRecord, ToolStatus, TraceSpan,
+    UpstreamPolicy, UpstreamTransportConfig, SKILL_MAX_FILES, SKILL_MAX_TOTAL_BYTES,
 };
 pub use rpc::{
     build_server_capabilities, build_server_discover_result, from_legacy_error_code,

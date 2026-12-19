@@ -12,6 +12,81 @@ use std::sync::atomic::Ordering;
 /// HTTP response tuple `(status_code, content_type, extra_headers, body_bytes)`.
 pub type HttpResponseTuple = (u16, String, Vec<(String, String)>, Vec<u8>);
 
+/// Internal response marker header signaling `listener.rs` to upgrade a validated
+/// `POST subscriptions/listen` (`Accept: text/event-stream`) into a live MCP SSE push stream.
+/// Always stripped by `listener.rs` before writing response headers to the wire.
+pub(crate) const INTERNAL_MCP_SSE_SCOPE_HEADER: &str = "X-Omni-Internal-Mcp-Sse-Scope";
+
+fn accept_wants_event_stream(headers: &HashMap<String, String>) -> bool {
+    get_header(headers, "accept")
+        .map(|v| v.to_ascii_lowercase().contains("text/event-stream"))
+        .unwrap_or(false)
+}
+
+fn extract_listen_param_uris(json_val: &JsonValue) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(params) = json_val.get("params") {
+        if let Some(uri) = params
+            .get("uri")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.push(uri.to_string());
+        }
+        if let Some(uris) = params.get("uris").and_then(|v| v.as_array()) {
+            for u in uris.iter().filter_map(|v| v.as_str()) {
+                let trimmed = u.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn validate_ext_uri_for_servers(
+    uri: &str,
+    allowed_servers: Option<&std::collections::HashSet<String>>,
+    only_server: Option<&str>,
+    scope_desc: &str,
+) -> Result<(), String> {
+    if let Some(rest) = uri.strip_prefix("ext://") {
+        if let Some((srv_name, _)) = rest.split_once('/') {
+            if let Some(allowed) = allowed_servers {
+                if !allowed.contains(srv_name) {
+                    return Err(format!("Resource '{}' not in {}", uri, scope_desc));
+                }
+            }
+            if let Some(expected) = only_server {
+                if srv_name != expected {
+                    return Err(format!("Resource '{}' not in {}", uri, scope_desc));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn register_listen_param_uris(
+    subscriptions: &super::SubscriptionRegistry,
+    scope_key: &str,
+    json_val: &JsonValue,
+    allowed_servers: Option<&std::collections::HashSet<String>>,
+    only_server: Option<&str>,
+    scope_desc: &str,
+) -> Result<(), String> {
+    let uris = extract_listen_param_uris(json_val);
+    for uri in &uris {
+        validate_ext_uri_for_servers(uri, allowed_servers, only_server, scope_desc)?;
+    }
+    for uri in uris {
+        subscriptions.try_subscribe(scope_key, &uri)?;
+    }
+    Ok(())
+}
+
 impl ProductionGatewayContext {
     /// Returns `true` when `path` is one of the 3 Streamable HTTP MCP endpoints:
     /// `/omni/mcp`, `/groups/<slug>/mcp`, or `/<service>/mcp`.
@@ -112,6 +187,12 @@ impl ProductionGatewayContext {
                 {
                     AuthRole::Admin
                 }
+                _ if path == "/api/skills/sources" || path.starts_with("/api/skills/sources/") => {
+                    AuthRole::Admin
+                }
+                _ if path == "/api/wasm-hooks" || path.starts_with("/api/wasm-hooks/") => {
+                    AuthRole::Admin
+                }
                 "/api/skills/sync-dir" => AuthRole::Admin,
                 _ if path == "/api/skills" && method.eq_ignore_ascii_case("GET") => AuthRole::Agent,
                 _ if path.starts_with("/api/skills/") && method.eq_ignore_ascii_case("GET") => {
@@ -134,6 +215,7 @@ impl ProductionGatewayContext {
                 "/api/codemode/suspended"
                 | "/api/codemode/resume"
                 | "/api/diffs/approve"
+                | "/api/vfs/approve"
                 | "/api/callbacks" => AuthRole::Approver,
                 _ if path.starts_with("/api/codemode/suspended/")
                     || path.starts_with("/api/callbacks/") =>
@@ -348,10 +430,44 @@ impl ProductionGatewayContext {
             } else {
                 incoming_sid
             };
-            let group_headers = session_id
+            let mut group_headers = session_id
                 .as_ref()
                 .map(|sid| vec![("Mcp-Session-Id".to_string(), sid.clone())])
                 .unwrap_or_default();
+            if rpc_method == "subscriptions/listen" && accept_wants_event_stream(headers) {
+                let scope_key = format!("group:{}", group.slug);
+                let allowed_servers: std::collections::HashSet<String> = group
+                    .entries
+                    .iter()
+                    .map(|e| e.server_name.clone())
+                    .collect();
+                if let Err(msg) = register_listen_param_uris(
+                    &self.subscriptions,
+                    &scope_key,
+                    &json_val,
+                    Some(&allowed_servers),
+                    None,
+                    &format!("group '{}'", group.slug),
+                ) {
+                    let req_id = json_val.get("id").cloned().unwrap_or(JsonValue::Null);
+                    return self.json_response_with_headers(
+                        200,
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {"code": -32601, "message": msg}
+                        }),
+                        group_headers,
+                    );
+                }
+                group_headers.push((INTERNAL_MCP_SSE_SCOPE_HEADER.to_string(), scope_key));
+                return (
+                    200,
+                    "text/event-stream; charset=utf-8".to_string(),
+                    group_headers,
+                    Vec::new(),
+                );
+            }
             return match self.handle_group_rpc(&group, &json_val, actor, Some(token), traceparent) {
                 Some(resp_json) => self.json_response_with_headers(200, resp_json, group_headers),
                 None => (
@@ -599,6 +715,39 @@ impl ProductionGatewayContext {
                                 Vec::new(),
                             );
                         }
+                        if req_method == Some("subscriptions/listen")
+                            && accept_wants_event_stream(headers)
+                            && self.cache.get_server_arc(&service_name).is_some()
+                        {
+                            let scope_key = format!("service:{}", service_name);
+                            if let Err(msg) = register_listen_param_uris(
+                                &self.subscriptions,
+                                &scope_key,
+                                &json_val,
+                                None,
+                                Some(&service_name),
+                                &format!("service '{}'", service_name),
+                            ) {
+                                let req_id = json_val.get("id").cloned().unwrap_or(JsonValue::Null);
+                                return self.json_response_with_headers(
+                                    200,
+                                    json!({
+                                        "jsonrpc": "2.0",
+                                        "id": req_id,
+                                        "error": {"code": -32601, "message": msg}
+                                    }),
+                                    resp_headers,
+                                );
+                            }
+                            resp_headers
+                                .push((INTERNAL_MCP_SSE_SCOPE_HEADER.to_string(), scope_key));
+                            return (
+                                200,
+                                "text/event-stream; charset=utf-8".to_string(),
+                                resp_headers,
+                                Vec::new(),
+                            );
+                        }
                         let resp_json = self.gateway.handle_batch_or_single_with_trace(
                             &service_name,
                             batch_or_single,
@@ -786,6 +935,39 @@ impl ProductionGatewayContext {
                         return (
                             202,
                             "application/json".to_string(),
+                            resp_headers,
+                            Vec::new(),
+                        );
+                    }
+                    if req_method == Some("subscriptions/listen")
+                        && accept_wants_event_stream(headers)
+                    {
+                        if let Err(msg) = register_listen_param_uris(
+                            &self.subscriptions,
+                            "global",
+                            &json_val,
+                            None,
+                            None,
+                            "global",
+                        ) {
+                            let req_id = json_val.get("id").cloned().unwrap_or(JsonValue::Null);
+                            return self.json_response_with_headers(
+                                200,
+                                json!({
+                                    "jsonrpc": "2.0",
+                                    "id": req_id,
+                                    "error": {"code": -32602, "message": msg}
+                                }),
+                                resp_headers,
+                            );
+                        }
+                        resp_headers.push((
+                            INTERNAL_MCP_SSE_SCOPE_HEADER.to_string(),
+                            "global".to_string(),
+                        ));
+                        return (
+                            200,
+                            "text/event-stream; charset=utf-8".to_string(),
                             resp_headers,
                             Vec::new(),
                         );
@@ -1016,6 +1198,9 @@ impl ProductionGatewayContext {
         } else if rpc_method == "resources/templates/list"
             || rpc_method == "resources/read"
             || rpc_method == "resources/directory/read"
+            || rpc_method == "resources/subscribe"
+            || rpc_method == "resources/unsubscribe"
+            || rpc_method == "subscriptions/listen"
             || rpc_method == "skills/list"
             || rpc_method == "skills/get"
             || rpc_method == "prompts/list"
@@ -1029,21 +1214,32 @@ impl ProductionGatewayContext {
                 .iter()
                 .map(|e| e.server_name.clone())
                 .collect();
-            if rpc_method == "resources/read" {
-                let uri = json_val
-                    .get("params")
-                    .and_then(|p| p.get("uri"))
-                    .and_then(|u| u.as_str())
-                    .unwrap_or("");
-                if let Some(rest) = uri.strip_prefix("ext://") {
-                    if let Some((srv_name, _)) = rest.split_once('/') {
-                        if !allowed_servers.contains(srv_name) {
-                            return Some(json!({
-                                "jsonrpc": "2.0",
-                                "id": req_id,
-                                "error": {"code": -32601, "message": format!("Resource '{}' not in group '{}'", uri, group.slug)}
-                            }));
-                        }
+            if rpc_method == "resources/read"
+                || rpc_method == "resources/subscribe"
+                || rpc_method == "subscriptions/listen"
+            {
+                let mut uris_to_check = extract_listen_param_uris(json_val);
+                if uris_to_check.is_empty() {
+                    if let Some(u) = json_val
+                        .get("params")
+                        .and_then(|p| p.get("uri"))
+                        .and_then(|u| u.as_str())
+                    {
+                        uris_to_check.push(u.to_string());
+                    }
+                }
+                for uri in uris_to_check {
+                    if let Err(msg) = validate_ext_uri_for_servers(
+                        &uri,
+                        Some(&allowed_servers),
+                        None,
+                        &format!("group '{}'", group.slug),
+                    ) {
+                        return Some(json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {"code": -32601, "message": msg}
+                        }));
                     }
                 }
             } else if rpc_method == "prompts/get" {

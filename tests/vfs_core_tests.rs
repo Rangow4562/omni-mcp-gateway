@@ -192,7 +192,7 @@ async fn omni_gateway_vfs_backend_mounts_fleet_enforces_mutation_policy_and_proj
     assert!(!String::from_utf8_lossy(&ro_out.bytes).contains("deny"));
 
     // 2. Test EventBus gap-safe invalidator (ring buffer wrap > 256 events)
-    let invalidator = spawn_event_bus_invalidator(ctx.clone(), vfs.clone());
+    let invalidator = spawn_event_bus_invalidator(ctx.clone(), vfs.clone(), false);
     // Prime cache with first read
     let _ = vfs.read_path("skills/triage-vfs/SKILL.md").await.unwrap();
     // Publish > 260 events to force ring-buffer wraparound + registry.reloaded

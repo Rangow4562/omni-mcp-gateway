@@ -1,4 +1,10 @@
-# AWS EKS preset — Amazon S3 (or S3-compatible R2/MinIO) blob storage + NGINX/ALB Ingress
+# AWS EKS preset — Keyless IRSA / EKS Pod Identity + Amazon S3 blob storage + NGINX/ALB Ingress
+serviceAccount:
+  create: true
+  annotations:
+    # AWS IRSA (IAM Roles for Service Accounts); omit when using EKS Pod Identity Association
+    eks.amazonaws.com/role-arn: "arn:aws:iam::123456789012:role/omni-mcp-s3-workload"
+
 gateway:
   publicBaseUrl: "https://mcp.aws.example.com"
   enableFileUploadsExtension: true

@@ -190,7 +190,7 @@ checksum = "685a9ac4b61f4e728e1d2c6a7844609c16527aeb5e6c865915c08e619c16410f"
 
 [[package]]
 name = "omni-fusefs"
-version = "7.1.0"
+version = "7.5.0"
 dependencies = [
  "libc",
  "omni-vfs",
@@ -200,7 +200,7 @@ dependencies = [
 
 [[package]]
 name = "omni-mcp"
-version = "7.1.0"
+version = "7.5.0"
 dependencies = [
  "getrandom",
  "omni-fusefs",
@@ -226,14 +226,14 @@ dependencies = [
 
 [[package]]
 name = "omni-vfs"
-version = "7.1.0"
+version = "7.5.0"
 dependencies = [
  "tokio",
 ]
 
 [[package]]
 name = "omni-vfs-ioctl"
-version = "7.1.0"
+version = "7.5.0"
 dependencies = [
  "libc",
  "omni-vfs",
@@ -242,7 +242,7 @@ dependencies = [
 
 [[package]]
 name = "omni-virtiofs"
-version = "7.1.0"
+version = "7.5.0"
 dependencies = [
  "libc",
  "omni-vfs",

@@ -3,9 +3,9 @@ name: omni-cli
 description: Operate OmniMCP from any terminal or CLI-first coding agent using omni, aifx, omni-gateway, or npx @rangow2260/omni-mcp for tool search, projected calls, Code Mode, skills installation, enterprise plugin packaging, Wasm registration, and migrations.
 ---
 
-# OmniMCP CLI Skill (`v7.1.0`)
+# OmniMCP CLI Skill (`v7.5.0`)
 
-Use this skill when driving OmniMCP from a shell or CLI-first coding agent. All commands work interchangeably via `omni`, `aifx`, `omni-gateway`, or pinned `npx @rangow2260/omni-mcp@7.1.0`.
+Use this skill when driving OmniMCP from a shell or CLI-first coding agent. All commands work interchangeably via `omni`, `aifx`, `omni-gateway`, or pinned `npx @rangow2260/omni-mcp@7.5.0`.
 
 > **Safety & RBAC Note**: Read-only discovery commands (`list`, `search`, `types`, `skills list`) require `Agent` role. Mutating commands (`import`, `wasm register`, `skills publish`, `migrate`) require `Admin` RBAC credentials supplied via environment variables (`OMNI_AUTH_TOKEN`, `OMNI_DATABASE_URL`) — never pass secrets in CLI arguments.
 
@@ -55,6 +55,12 @@ omni fs search "refund" --semantic --group billing
 
 # Execute a VFS tool with response projection (default policy: require-approval)
 omni fs exec tools/accounting_get_balance --args '{}' --omni-project id,balance --pretty
+
+# Issue a cryptographically signed VFS mutation approval token (Approver role)
+omni fs approve accounting refund --args '{"ride_id":"r_1","reason":"dispute"}'
+
+# Mount read-only WebDAV VFS on localhost (Windows / macOS / Linux)
+omni fs webdav --port 8089 --group billing
 
 # Export a read-only VFS snapshot directory (Windows/macOS/Linux)
 omni fs export ./omni-snapshot --group billing

@@ -91,15 +91,23 @@ pub fn gather_entropy(dest: &mut [u8]) {
 
 /// Returns the HMAC key used to sign and verify continuation frames.
 ///
-/// Uses `OMNI_AUTH_SECRET` when configured. Otherwise a random per-process key
-/// is generated, so no publicly known constant can be used to forge frames
+/// Uses `OMNI_AUTH_SECRET` when configured (checking already-initialized global config
+/// first, then `std::env::var("OMNI_AUTH_SECRET")` directly so pure-remote/stateless
+/// callers never trigger `create_dir_all`). Otherwise a random per-process key is
+/// generated, so no publicly known constant can be used to forge frames
 /// (frames signed in one process are then not resumable after a restart).
 pub fn continuation_key() -> &'static str {
     static KEY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     KEY.get_or_init(|| {
-        let secret = crate::config::get_config().auth_secret;
-        if !secret.is_empty() {
-            return secret;
+        if let Some(cfg) = crate::config::try_get_config() {
+            if !cfg.auth_secret.is_empty() {
+                return cfg.auth_secret;
+            }
+        }
+        if let Ok(secret) = std::env::var("OMNI_AUTH_SECRET") {
+            if !secret.is_empty() {
+                return secret;
+            }
         }
         let mut buf = [0u8; 32];
         gather_entropy(&mut buf);
@@ -2251,6 +2259,84 @@ pub const SKILL_MAX_FILES: usize = 512;
 /// Maximum total payload size (16 MiB) permitted in a single MCP Skill bundle (SEP-2640).
 pub const SKILL_MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 
+/// Encodes arbitrary bytes into standard RFC 4648 base64 with `=` padding.
+pub fn encode_base64_standard(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i + 3 <= input.len() {
+        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8) | (input[i + 2] as u32);
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        out.push(TABLE[(n & 0x3f) as usize] as char);
+        i += 3;
+    }
+    let rem = input.len() - i;
+    if rem == 1 {
+        let n = (input[i] as u32) << 16;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push('=');
+        out.push('=');
+    } else if rem == 2 {
+        let n = ((input[i] as u32) << 16) | ((input[i + 1] as u32) << 8);
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        out.push('=');
+    }
+    out
+}
+
+/// Decodes standard (or URL-safe) RFC 4648 base64 into raw bytes, rejecting malformed payloads.
+pub fn decode_base64_standard(input: &str) -> Result<Vec<u8>, String> {
+    let cleaned: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    if cleaned.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut pad_count = 0usize;
+    let mut data_len = cleaned.len();
+    while data_len > 0 && cleaned[data_len - 1] == b'=' {
+        pad_count += 1;
+        data_len -= 1;
+    }
+    if pad_count > 2 {
+        return Err("Invalid base64 padding".to_string());
+    }
+    if pad_count > 0 && cleaned.len() % 4 != 0 {
+        return Err("Invalid padded base64 length".to_string());
+    }
+    if data_len % 4 == 1 {
+        return Err("Invalid base64 quantum length".to_string());
+    }
+    let mut out = Vec::with_capacity((data_len * 3) / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for &b in &cleaned[..data_len] {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' => return Err("Unexpected '=' padding in middle of base64 payload".to_string()),
+            _ => return Err(format!("Invalid base64 byte: 0x{:02x}", b)),
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+            buf &= (1 << bits) - 1;
+        }
+    }
+    if bits > 0 && buf != 0 {
+        return Err("Invalid base64: non-zero trailing pad bits".to_string());
+    }
+    Ok(out)
+}
+
 /// A single file entry within an MCP Skill bundle (`io.modelcontextprotocol/skills`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SkillFileEntry {
@@ -2259,6 +2345,7 @@ pub struct SkillFileEntry {
     pub content: String,
     pub size_bytes: usize,
     pub sha256: String,
+    pub is_binary: bool,
 }
 
 impl SkillFileEntry {
@@ -2278,6 +2365,34 @@ impl SkillFileEntry {
             content,
             size_bytes,
             sha256,
+            is_binary: false,
+        }
+    }
+
+    /// Creates a binary skill attachment entry whose `content` stores standard base64
+    /// while `size_bytes` and `sha256` reflect the decoded raw bytes.
+    pub fn new_binary(path: impl Into<String>, mime_type: impl Into<String>, raw: &[u8]) -> Self {
+        let path = path.into();
+        let mime_type = mime_type.into();
+        let content = encode_base64_standard(raw);
+        let size_bytes = raw.len();
+        let sha256 = crate::storage::audit_log::sha256_hex(raw);
+        Self {
+            path,
+            mime_type,
+            content,
+            size_bytes,
+            sha256,
+            is_binary: true,
+        }
+    }
+
+    /// Returns the raw file bytes (base64-decoded when `is_binary`, UTF-8 bytes otherwise).
+    pub fn raw_bytes(&self) -> Result<Vec<u8>, String> {
+        if self.is_binary {
+            decode_base64_standard(&self.content)
+        } else {
+            Ok(self.content.as_bytes().to_vec())
         }
     }
 
@@ -2288,40 +2403,68 @@ impl SkillFileEntry {
             "content": self.content.clone(),
             "size_bytes": self.size_bytes as i64,
             "sha256": self.sha256.clone(),
+            "is_binary": self.is_binary,
         })
     }
 
     pub fn from_json(v: &JsonValue) -> Option<Self> {
         let path = v.get("path")?.as_str()?.to_string();
+        let is_binary = v
+            .get("is_binary")
+            .or_else(|| v.get("isBinary"))
+            .and_then(|x| x.as_bool())
+            .unwrap_or_else(|| v.get("content").is_none() && v.get("blob").is_some());
         let mime_type = v
             .get("mime_type")
             .or_else(|| v.get("mimeType"))
             .and_then(|x| x.as_str())
-            .unwrap_or("text/markdown")
+            .unwrap_or(if is_binary {
+                "application/octet-stream"
+            } else {
+                "text/markdown"
+            })
             .to_string();
         let content = v
             .get("content")
+            .or_else(|| v.get("blob"))
             .and_then(|x| x.as_str())
             .unwrap_or("")
             .to_string();
+        let decoded_if_binary = if is_binary {
+            decode_base64_standard(&content).ok()
+        } else {
+            None
+        };
         let size_bytes = v
             .get("size_bytes")
             .or_else(|| v.get("sizeBytes"))
             .and_then(|x| x.as_u64())
             .map(|n| n as usize)
-            .unwrap_or_else(|| content.len());
+            .unwrap_or_else(|| {
+                decoded_if_binary
+                    .as_ref()
+                    .map(|b| b.len())
+                    .unwrap_or_else(|| content.len())
+            });
         let sha256 = v
             .get("sha256")
             .and_then(|x| x.as_str())
             .filter(|s| !s.is_empty())
             .map(String::from)
-            .unwrap_or_else(|| crate::storage::audit_log::sha256_hex(content.as_bytes()));
+            .unwrap_or_else(|| {
+                if let Some(ref raw) = decoded_if_binary {
+                    crate::storage::audit_log::sha256_hex(raw)
+                } else {
+                    crate::storage::audit_log::sha256_hex(content.as_bytes())
+                }
+            });
         Some(Self {
             path,
             mime_type,
             content,
             size_bytes,
             sha256,
+            is_binary,
         })
     }
 }
@@ -2462,13 +2605,17 @@ impl SkillRecord {
         let mut buf = String::new();
         for f in sorted {
             let file_hash = if f.sha256.is_empty() {
-                crate::storage::audit_log::sha256_hex(f.content.as_bytes())
+                if let Ok(raw) = f.raw_bytes() {
+                    crate::storage::audit_log::sha256_hex(&raw)
+                } else {
+                    crate::storage::audit_log::sha256_hex(f.content.as_bytes())
+                }
             } else {
                 f.sha256.clone()
             };
             buf.push_str(&f.path);
             buf.push('\0');
-            buf.push_str(&f.content.len().to_string());
+            buf.push_str(&f.size_bytes.to_string());
             buf.push('\0');
             buf.push_str(&file_hash);
             buf.push('\n');
@@ -2513,8 +2660,26 @@ impl SkillRecord {
                     f.path, self.slug
                 ));
             }
-            f.size_bytes = f.content.len();
-            f.sha256 = crate::storage::audit_log::sha256_hex(f.content.as_bytes());
+            if f.is_binary {
+                if f.path == "SKILL.md" {
+                    return Err(format!(
+                        "Skill '{}' root SKILL.md must be UTF-8 markdown, not binary",
+                        self.slug
+                    ));
+                }
+                let raw = f.raw_bytes().map_err(|e| {
+                    format!(
+                        "Invalid base64 binary payload for '{}' in skill '{}': {}",
+                        f.path, self.slug, e
+                    )
+                })?;
+                f.content = encode_base64_standard(&raw);
+                f.size_bytes = raw.len();
+                f.sha256 = crate::storage::audit_log::sha256_hex(&raw);
+            } else {
+                f.size_bytes = f.content.len();
+                f.sha256 = crate::storage::audit_log::sha256_hex(f.content.as_bytes());
+            }
             total_bytes = total_bytes.saturating_add(f.size_bytes);
             if total_bytes > SKILL_MAX_TOTAL_BYTES {
                 return Err(format!(

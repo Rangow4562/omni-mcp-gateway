@@ -17,7 +17,7 @@ RUN cargo build --release --locked --features "os-csprng,tls-rustls,async-runtim
     cargo build --release --locked -p omni-vfs-ioctl --bin omni-fs-helper
 
 FROM debian:trixie-slim AS runner
-LABEL org.opencontainers.image.version="7.1.0"
+LABEL org.opencontainers.image.version="7.5.0"
 WORKDIR /app
 
 ENV OMNI_HOST=0.0.0.0 \

@@ -9,9 +9,10 @@ use super::auth::is_origin_allowed;
 #[cfg(feature = "tls-rustls")]
 use super::http_codec::build_inbound_tls_config;
 use super::http_codec::{get_header, read_line_capped, send_raw_error_response};
+use super::mcp_router::INTERNAL_MCP_SSE_SCOPE_HEADER;
 #[cfg(feature = "async-runtime")]
-use super::sse::stream_sse_async;
-use super::sse::stream_sse_sync;
+use super::sse::{stream_mcp_subscriptions_async, stream_sse_async};
+use super::sse::{stream_mcp_subscriptions_sync, stream_sse_sync};
 use super::{get_gateway_context, AutoSyncScheduler, ProductionGatewayContext};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -26,29 +27,52 @@ use std::sync::{mpsc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-/// 100% Non-blocking, `#![forbid(unsafe_code)]` async TLS server stream bridging
-/// `tokio::net::TcpStream` and `rustls::ServerConnection` sans-I/O state machine.
+/// 100% Non-blocking, `#![forbid(unsafe_code)]` async TLS stream bridging
+/// `tokio::net::TcpStream` and `rustls::Connection` (`ServerConnection` or `ClientConnection`)
+/// sans-I/O state machine.
 #[cfg(all(feature = "async-runtime", feature = "tls-rustls"))]
 pub struct AsyncTlsStream {
     tcp: tokio::net::TcpStream,
-    conn: rustls::ServerConnection,
+    conn: rustls::Connection,
     write_buf: Vec<u8>,
     write_pos: usize,
     peer_eof: bool,
     close_notify_sent: bool,
 }
 
+/// Type alias for client-side non-blocking async TLS streams sharing the exact same
+/// `#![forbid(unsafe_code)]` sans-I/O `AsyncRead`/`AsyncWrite` state machine as `AsyncTlsStream`.
+#[cfg(all(feature = "async-runtime", feature = "tls-rustls"))]
+pub type AsyncClientTlsStream = AsyncTlsStream;
+
 #[cfg(all(feature = "async-runtime", feature = "tls-rustls"))]
 impl AsyncTlsStream {
-    /// Performs the TLS 1.2/1.3 (and optional mTLS) handshake completely asynchronously.
+    /// Performs the server-side TLS 1.2/1.3 (and optional mTLS) handshake completely asynchronously.
     pub async fn accept(
-        mut tcp: tokio::net::TcpStream,
+        tcp: tokio::net::TcpStream,
         config: Arc<rustls::ServerConfig>,
     ) -> std::io::Result<Self> {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let mut conn = rustls::ServerConnection::new(config)
+        let conn = rustls::ServerConnection::new(config)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        Self::handshake(tcp, rustls::Connection::Server(conn)).await
+    }
+
+    /// Performs the client-side TLS 1.2/1.3 (and optional mTLS) handshake completely asynchronously.
+    pub async fn connect(
+        tcp: tokio::net::TcpStream,
+        config: Arc<rustls::ClientConfig>,
+        server_name: rustls::pki_types::ServerName<'static>,
+    ) -> std::io::Result<Self> {
+        let conn = rustls::ClientConnection::new(config, server_name)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        Self::handshake(tcp, rustls::Connection::Client(conn)).await
+    }
+
+    async fn handshake(
+        mut tcp: tokio::net::TcpStream,
+        mut conn: rustls::Connection,
+    ) -> std::io::Result<Self> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let mut net_buf = [0u8; 8192];
         let mut out_buf = Vec::with_capacity(4096);
@@ -76,9 +100,14 @@ impl AsyncTlsStream {
                     ));
                 }
                 let mut cursor = std::io::Cursor::new(&net_buf[..n]);
-                conn.read_tls(&mut cursor)?;
-                conn.process_new_packets()
-                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                while (cursor.position() as usize) < n {
+                    let read_n = conn.read_tls(&mut cursor)?;
+                    if read_n == 0 {
+                        break;
+                    }
+                    conn.process_new_packets()
+                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                }
             }
         }
 
@@ -934,6 +963,30 @@ pub async fn handle_async_stream<S>(
             return;
         }
 
+        if status == 200 {
+            if let Some(scope_marker) = extra_headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(INTERNAL_MCP_SSE_SCOPE_HEADER))
+                .map(|(_, v)| v.clone())
+            {
+                let clean_headers: Vec<(String, String)> = extra_headers
+                    .into_iter()
+                    .filter(|(k, _)| !k.eq_ignore_ascii_case(INTERNAL_MCP_SSE_SCOPE_HEADER))
+                    .collect();
+                let w = reader.get_mut();
+                stream_mcp_subscriptions_async(
+                    w,
+                    &ctx,
+                    &headers,
+                    &clean_headers,
+                    &scope_marker,
+                    &mut shutdown_rx,
+                )
+                .await;
+                return;
+            }
+        }
+
         let status_text = match status {
             200 => "OK",
             202 => "Accepted",
@@ -970,6 +1023,9 @@ pub async fn handle_async_stream<S>(
             conn_header
         );
         for (ek, ev) in extra_headers {
+            if ek.eq_ignore_ascii_case(INTERNAL_MCP_SSE_SCOPE_HEADER) {
+                continue;
+            }
             response_header.push_str(&format!("{}: {}\r\n", ek, ev));
         }
         if let Some(origin) = get_header(&headers, "origin") {
@@ -1277,6 +1333,27 @@ pub fn handle_stream<S: Read + Write>(stream: S, ctx: &ProductionGatewayContext)
             return;
         }
 
+        if status == 200 {
+            if let Some(scope_marker) = extra_headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(INTERNAL_MCP_SSE_SCOPE_HEADER))
+                .map(|(_, v)| v.clone())
+            {
+                let clean_headers: Vec<(String, String)> = extra_headers
+                    .into_iter()
+                    .filter(|(k, _)| !k.eq_ignore_ascii_case(INTERNAL_MCP_SSE_SCOPE_HEADER))
+                    .collect();
+                stream_mcp_subscriptions_sync(
+                    reader.get_mut(),
+                    ctx,
+                    &headers,
+                    &clean_headers,
+                    &scope_marker,
+                );
+                return;
+            }
+        }
+
         let status_text = match status {
             200 => "OK",
             400 => "Bad Request",
@@ -1333,6 +1410,9 @@ pub fn handle_stream<S: Read + Write>(stream: S, ctx: &ProductionGatewayContext)
 
         header_str.push_str(&format!("Connection: {}\r\n", conn_hdr));
         for (hk, hv) in extra_headers {
+            if hk.eq_ignore_ascii_case(INTERNAL_MCP_SSE_SCOPE_HEADER) {
+                continue;
+            }
             header_str.push_str(&format!("{}: {}\r\n", hk, hv));
         }
         header_str.push_str("\r\n");

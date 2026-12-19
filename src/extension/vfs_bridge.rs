@@ -10,6 +10,10 @@
 use crate::control_plane::{SkillAccessScope, SkillEngine};
 use crate::data_plane::projection::ResponseProjectionEngine;
 use crate::data_plane::semantic_index::{rank_hybrid_rrf, HybridDocument};
+pub use crate::extension::vfs_approval::{
+    canonical_args_sha256, IssuedVfsApproval, VerifiedVfsApproval, VfsApprovalReplayCache,
+    VfsApprovalSigner, VFS_APPROVAL_REPLAY_CACHE_MAX,
+};
 use crate::json::JsonValue;
 use crate::models::{RPCRequest, ToolRecord, ToolStatus as OmniToolStatus};
 use crate::server::ProductionGatewayContext;
@@ -34,6 +38,7 @@ pub struct OmniVfsMetrics {
     pub tool_execs_total: AtomicU64,
     pub mutation_denials_total: AtomicU64,
     pub cache_invalidations_total: AtomicU64,
+    pub catalog_reloads_total: AtomicU64,
     pub remote_requests_total: AtomicU64,
 }
 
@@ -61,6 +66,9 @@ impl OmniVfsMetrics {
              # HELP omni_vfs_cache_invalidations_total Total VFS cache invalidations triggered by EventBus\n\
              # TYPE omni_vfs_cache_invalidations_total counter\n\
              omni_vfs_cache_invalidations_total {}\n\
+             # HELP omni_vfs_catalog_reloads_total Total VFS catalog tree reloads completed\n\
+             # TYPE omni_vfs_catalog_reloads_total counter\n\
+             omni_vfs_catalog_reloads_total {}\n\
              # HELP omni_vfs_remote_requests_total Total remote upstream VFS RPCs\n\
              # TYPE omni_vfs_remote_requests_total counter\n\
              omni_vfs_remote_requests_total {}\n",
@@ -69,6 +77,7 @@ impl OmniVfsMetrics {
             self.tool_execs_total.load(Ordering::Relaxed),
             self.mutation_denials_total.load(Ordering::Relaxed),
             self.cache_invalidations_total.load(Ordering::Relaxed),
+            self.catalog_reloads_total.load(Ordering::Relaxed),
             self.remote_requests_total.load(Ordering::Relaxed),
         )
     }
@@ -298,6 +307,8 @@ pub struct OmniGatewayVfsBackend {
     label: String,
     mutation_policy: VfsMutationPolicy,
     actor: String,
+    approval_signer: VfsApprovalSigner,
+    approval_replay_cache: Arc<VfsApprovalReplayCache>,
 }
 
 impl OmniGatewayVfsBackend {
@@ -308,13 +319,21 @@ impl OmniGatewayVfsBackend {
         actor: impl Into<String>,
     ) -> Self {
         let label = scope.label();
+        let approval_signer = VfsApprovalSigner::from_env_or_config(Some(&ctx.config.auth_secret));
         Self {
             ctx,
             scope,
             label,
             mutation_policy,
             actor: actor.into(),
+            approval_signer,
+            approval_replay_cache: Arc::new(VfsApprovalReplayCache::default()),
         }
+    }
+
+    pub fn with_approval_signer(mut self, signer: VfsApprovalSigner) -> Self {
+        self.approval_signer = signer;
+        self
     }
 
     pub fn mutation_policy(&self) -> VfsMutationPolicy {
@@ -360,27 +379,95 @@ impl OmniGatewayVfsBackend {
                 global_vfs_metrics()
                     .mutation_denials_total
                     .fetch_add(1, Ordering::Relaxed);
-                Err(format!(
+                let msg = format!(
                     "VFS mutation policy 'deny' blocked mutating tool '{}'. Override with --mutation-policy allow or OMNI_VFS_MUTATION_POLICY.",
                     tool_name
-                ))
+                );
+                self.ctx.audit_store.record_invocation(
+                    &self.actor,
+                    &self.label,
+                    tool_name,
+                    &json!({
+                        "args_sha256": canonical_args_sha256(args),
+                        "policy": "deny",
+                        "reason": msg.clone()
+                    }),
+                    "VFS_APPROVAL_DENIED",
+                    0,
+                );
+                Err(msg)
             }
             VfsMutationPolicy::RequireApproval => {
-                let has_approval = args
+                let token_opt = args
                     .get("_approval_token")
                     .and_then(|v| v.as_str())
-                    .map(|s| !s.trim().is_empty())
-                    .unwrap_or(false);
-                if has_approval {
-                    Ok(())
-                } else {
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let Some(token) = token_opt else {
                     global_vfs_metrics()
                         .mutation_denials_total
                         .fetch_add(1, Ordering::Relaxed);
-                    Err(format!(
-                        "APPROVAL_REQUIRED: VFS mutation policy 'require-approval' requires explicit approval before executing mutating tool '{}' (pass _approval_token or override --mutation-policy allow).",
+                    let msg = format!(
+                        "APPROVAL_REQUIRED: VFS mutation policy 'require-approval' requires a cryptographically signed approval token before executing mutating tool '{}' (obtain via `omni fs approve` or `POST /api/v1/vfs/approve`, or override --mutation-policy allow).",
                         tool_name
-                    ))
+                    );
+                    self.ctx.audit_store.record_invocation(
+                        &self.actor,
+                        &self.label,
+                        tool_name,
+                        &json!({
+                            "args_sha256": canonical_args_sha256(args),
+                            "policy": "require-approval",
+                            "reason": "missing_token"
+                        }),
+                        "VFS_APPROVAL_DENIED",
+                        0,
+                    );
+                    return Err(msg);
+                };
+
+                match self.approval_signer.verify(
+                    token,
+                    &self.label,
+                    tool_name,
+                    args,
+                    Some(&self.actor),
+                    &self.approval_replay_cache,
+                ) {
+                    Ok(verified) => {
+                        self.ctx.audit_store.record_invocation(
+                            &self.actor,
+                            &self.label,
+                            tool_name,
+                            &json!({
+                                "args_sha256": verified.args_sha256,
+                                "subject": verified.subject,
+                                "nonce": verified.nonce,
+                                "expires_at": verified.expires_at as i64
+                            }),
+                            "VFS_APPROVAL_VERIFIED",
+                            0,
+                        );
+                        Ok(())
+                    }
+                    Err(reason) => {
+                        global_vfs_metrics()
+                            .mutation_denials_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        self.ctx.audit_store.record_invocation(
+                            &self.actor,
+                            &self.label,
+                            tool_name,
+                            &json!({
+                                "args_sha256": canonical_args_sha256(args),
+                                "policy": "require-approval",
+                                "reason": reason.clone()
+                            }),
+                            "VFS_APPROVAL_DENIED",
+                            0,
+                        );
+                        Err(reason)
+                    }
                 }
             }
         }
@@ -568,10 +655,11 @@ impl OmniGatewayVfsBackend {
             .fetch_add(1, Ordering::Relaxed);
         if uri.starts_with("skill://") {
             let scope = self.skill_scope();
-            let (_, mime, content) = self.ctx.skills.read_skill_resource(uri, &scope)?;
+            let (_, entry) = self.ctx.skills.read_skill_file(uri, &scope)?;
+            let bytes = entry.raw_bytes()?;
             return Ok(ResourcePayload {
-                bytes: content.into_bytes(),
-                mime: Some(mime),
+                bytes,
+                mime: Some(entry.mime_type),
                 ttl: Some(Duration::from_secs(30)),
             });
         }
@@ -601,6 +689,9 @@ impl OmniGatewayVfsBackend {
         }
         let tool_record = self.resolve_tool_record(&req.name);
         self.check_mutation_policy(&req.name, tool_record.as_ref(), &args)?;
+        // Strip OmniMCP-private governance tokens before forwarding to downstream tools
+        // so strict JSON schemas (`additionalProperties: false`) never reject them.
+        args.remove("_approval_token");
         if let Some(fields) = req.projection {
             args.insert(
                 "_projection",
@@ -774,55 +865,250 @@ impl VfsBackend for OmniGatewayVfsBackend {
     }
 }
 
-/// Spawns a background task that watches `ctx.event_bus` and performs gap-safe cache
-/// invalidation on `vfs`. If the 256-entry `EventBus` ring buffer wraps past `last_seq`,
-/// all VFS caches are cleared unconditionally.
+fn is_catalog_mutation_event(event_type: &str) -> bool {
+    matches!(
+        event_type,
+        "skills.saved"
+            | "skills.updated"
+            | "skills.deleted"
+            | "server.updated"
+            | "tool.updated"
+            | "registry.reloaded"
+            | "registry.wasm_tool_registered"
+            | "registry.config_imported"
+            | "group.updated"
+    )
+}
+
+/// Spawns a background task that watches `ctx.event_bus` (0ms broadcast wakeups + gap-safe
+/// ring-buffer fallback) and performs cache invalidation and, when `watch_catalog` is enabled,
+/// debounced live catalog tree reloads (`Vfs::reload()`) on all catalog mutation events.
 pub fn spawn_event_bus_invalidator(
     ctx: Arc<ProductionGatewayContext>,
     vfs: Arc<Vfs>,
+    watch_catalog: bool,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        use tokio::sync::broadcast::error::RecvError;
+
+        const DEBOUNCE: Duration = Duration::from_millis(100);
+        let mut rx = ctx.event_bus.subscribe();
         let mut last_seq = ctx.event_bus.latest_seq();
-        let mut interval = tokio::time::interval(Duration::from_millis(250));
-        loop {
-            interval.tick().await;
-            let events = ctx.event_bus.since(last_seq);
-            if events.is_empty() {
-                continue;
-            }
-            if let Some(first) = events.first() {
-                if first.seq > last_seq.saturating_add(1) {
+        let mut reload_pending = false;
+        let debounce_sleep = tokio::time::sleep(Duration::from_secs(86_400));
+        tokio::pin!(debounce_sleep);
+
+        let handle_event = |ev: &crate::server::GatewayEvent, reload_flag: &mut bool| {
+            if is_catalog_mutation_event(&ev.event_type) {
+                if let Some(uri) = ev.payload.get("uri").and_then(|v| v.as_str()) {
+                    vfs.invalidate_uri(uri);
+                } else {
                     vfs.clear_all_caches();
-                    global_vfs_metrics()
-                        .cache_invalidations_total
-                        .fetch_add(1, Ordering::Relaxed);
+                }
+                global_vfs_metrics()
+                    .cache_invalidations_total
+                    .fetch_add(1, Ordering::Relaxed);
+                if watch_catalog {
+                    *reload_flag = true;
+                }
+            } else if ev.event_type == "resource.updated" {
+                if let Some(uri) = ev.payload.get("uri").and_then(|v| v.as_str()) {
+                    vfs.invalidate_uri(uri);
+                } else {
+                    vfs.clear_all_caches();
+                }
+                global_vfs_metrics()
+                    .cache_invalidations_total
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+        };
+
+        loop {
+            tokio::select! {
+                _ = &mut debounce_sleep, if reload_pending => {
+                    reload_pending = false;
+                    if vfs.reload().await.is_ok() {
+                        global_vfs_metrics()
+                            .catalog_reloads_total
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                recv = rx.recv() => {
+                    let mut should_arm = false;
+                    match recv {
+                        Ok(ev) => {
+                            if ev.seq <= last_seq {
+                                continue;
+                            }
+                            if ev.seq > last_seq.saturating_add(1) {
+                                // Drain any intermediate events or handle ring-buffer wrap.
+                                let missed = ctx.event_bus.since(last_seq);
+                                if missed.first().map(|f| f.seq > last_seq.saturating_add(1)).unwrap_or(true) {
+                                    vfs.clear_all_caches();
+                                    global_vfs_metrics()
+                                        .cache_invalidations_total
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    if watch_catalog {
+                                        should_arm = true;
+                                    }
+                                }
+                                for m in missed {
+                                    last_seq = m.seq;
+                                    handle_event(&m, &mut should_arm);
+                                }
+                            } else {
+                                last_seq = ev.seq;
+                                handle_event(&ev, &mut should_arm);
+                            }
+                        }
+                        Err(RecvError::Lagged(_)) => {
+                            vfs.clear_all_caches();
+                            global_vfs_metrics()
+                                .cache_invalidations_total
+                                .fetch_add(1, Ordering::Relaxed);
+                            if watch_catalog {
+                                should_arm = true;
+                            }
+                            for ev in ctx.event_bus.since(last_seq) {
+                                last_seq = ev.seq;
+                                handle_event(&ev, &mut should_arm);
+                            }
+                        }
+                        Err(RecvError::Closed) => break,
+                    }
+                    if should_arm {
+                        reload_pending = true;
+                        debounce_sleep.as_mut().reset(tokio::time::Instant::now() + DEBOUNCE);
+                    }
                 }
             }
-            for ev in events {
-                last_seq = ev.seq;
-                match ev.event_type.as_str() {
-                    "registry.reloaded" | "skills.updated" | "skills.deleted"
-                    | "server.updated" | "tool.updated" => {
-                        if let Some(uri) = ev.payload.get("uri").and_then(|v| v.as_str()) {
-                            vfs.invalidate_uri(uri);
-                        } else {
-                            vfs.clear_all_caches();
+        }
+    })
+}
+
+async fn fetch_remote_catalog_digest(session: &HttpUpstreamSession) -> Result<[u8; 32], String> {
+    let mut tools = session.fetch_raw_tools_async().await?;
+    let mut resources = session.fetch_raw_resources_async().await?;
+    let mut skills = session.fetch_skills_async().await?;
+    // Sort canonically so non-deterministic server HashMap ordering never triggers spurious reloads.
+    tools.sort_by_cached_key(|v| v.to_string_compact());
+    resources.sort_by_cached_key(|v| v.to_string_compact());
+    skills.sort_by_cached_key(|v| v.to_string_compact());
+    let canonical = json!({
+        "tools": JsonValue::Array(tools),
+        "resources": JsonValue::Array(resources),
+        "skills": JsonValue::Array(skills),
+    })
+    .to_string_compact();
+    Ok(crate::storage::sha256(canonical.as_bytes()))
+}
+
+/// Spawns a background watcher for remote HTTP VFS mounts (`--watch-catalog --url <url>`).
+///
+/// Prefers MCP `2026-07-28` `POST subscriptions/listen` SSE push streaming with `Last-Event-ID`
+/// resume, and falls back seamlessly to SHA-256-deduped polling at `poll_interval` when the
+/// remote server does not advertise or accept SSE subscription push.
+pub fn spawn_remote_catalog_watcher(
+    session: Arc<HttpUpstreamSession>,
+    vfs: Arc<Vfs>,
+    poll_interval: Duration,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let effective_interval = poll_interval.max(Duration::from_millis(100));
+        let mut last_event_id: Option<String> = None;
+        let mut last_digest: Option<[u8; 32]> = fetch_remote_catalog_digest(&session).await.ok();
+
+        loop {
+            // 1. Primary path: live MCP 2026-07-28 SSE push stream
+            if let Ok(mut sse) = session
+                .open_subscription_stream_async(last_event_id.as_deref())
+                .await
+            {
+                let mut reload_pending = false;
+                let debounce = tokio::time::sleep(Duration::from_secs(86_400));
+                tokio::pin!(debounce);
+                loop {
+                    tokio::select! {
+                        _ = &mut debounce, if reload_pending => {
+                            reload_pending = false;
+                            if vfs.reload().await.is_ok() {
+                                global_vfs_metrics()
+                                    .catalog_reloads_total
+                                    .fetch_add(1, Ordering::Relaxed);
+                                if let Ok(d) = fetch_remote_catalog_digest(&session).await {
+                                    last_digest = Some(d);
+                                }
+                            }
                         }
+                        ev_res = sse.next_event() => {
+                            match ev_res {
+                                Ok(Some(frame)) => {
+                                    if let Some(id) = frame.id {
+                                        last_event_id = Some(id);
+                                    }
+                                    if let Ok(msg) = JsonValue::parse(&frame.data) {
+                                        let method = msg.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                                        match method {
+                                            "notifications/resources/updated" => {
+                                                if let Some(uri) = msg
+                                                    .get("params")
+                                                    .and_then(|p| p.get("uri"))
+                                                    .and_then(|v| v.as_str())
+                                                {
+                                                    vfs.invalidate_uri(uri);
+                                                    global_vfs_metrics()
+                                                        .cache_invalidations_total
+                                                        .fetch_add(1, Ordering::Relaxed);
+                                                    if uri.starts_with("skill://") {
+                                                        reload_pending = true;
+                                                        debounce.as_mut().reset(
+                                                            tokio::time::Instant::now()
+                                                                + Duration::from_millis(100),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            "notifications/tools/list_changed"
+                                            | "notifications/resources/list_changed"
+                                            | "notifications/prompts/list_changed" => {
+                                                vfs.clear_all_caches();
+                                                global_vfs_metrics()
+                                                    .cache_invalidations_total
+                                                    .fetch_add(1, Ordering::Relaxed);
+                                                reload_pending = true;
+                                                debounce.as_mut().reset(
+                                                    tokio::time::Instant::now()
+                                                        + Duration::from_millis(100),
+                                                );
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                Ok(None) | Err(_) => {
+                                    if reload_pending && vfs.reload().await.is_ok() {
+                                        global_vfs_metrics()
+                                            .catalog_reloads_total
+                                            .fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 2. Fallback path: SHA-256-deduped polling interval
+            tokio::time::sleep(effective_interval).await;
+            if let Ok(digest) = fetch_remote_catalog_digest(&session).await {
+                if last_digest != Some(digest) {
+                    last_digest = Some(digest);
+                    if vfs.reload().await.is_ok() {
                         global_vfs_metrics()
-                            .cache_invalidations_total
+                            .catalog_reloads_total
                             .fetch_add(1, Ordering::Relaxed);
                     }
-                    "resource.updated" => {
-                        if let Some(uri) = ev.payload.get("uri").and_then(|v| v.as_str()) {
-                            vfs.invalidate_uri(uri);
-                        } else {
-                            vfs.clear_all_caches();
-                        }
-                        global_vfs_metrics()
-                            .cache_invalidations_total
-                            .fetch_add(1, Ordering::Relaxed);
-                    }
-                    _ => {}
                 }
             }
         }
@@ -843,6 +1129,9 @@ pub struct RemoteMcpVfsBackend {
     concurrency: Arc<Semaphore>,
     mutation_policy: VfsMutationPolicy,
     tool_annotations: Arc<Mutex<HashMap<String, Option<bool>>>>,
+    approval_signer: VfsApprovalSigner,
+    approval_replay_cache: Arc<VfsApprovalReplayCache>,
+    actor: Option<String>,
 }
 
 impl RemoteMcpVfsBackend {
@@ -858,6 +1147,9 @@ impl RemoteMcpVfsBackend {
             concurrency: Arc::new(Semaphore::new(max_inflight.max(1))),
             mutation_policy,
             tool_annotations: Arc::new(Mutex::new(HashMap::new())),
+            approval_signer: VfsApprovalSigner::from_env(),
+            approval_replay_cache: Arc::new(VfsApprovalReplayCache::default()),
+            actor: None,
         }
     }
 
@@ -873,6 +1165,27 @@ impl RemoteMcpVfsBackend {
             concurrency: Arc::new(Semaphore::new(max_inflight.max(1))),
             mutation_policy,
             tool_annotations: Arc::new(Mutex::new(HashMap::new())),
+            approval_signer: VfsApprovalSigner::from_env(),
+            approval_replay_cache: Arc::new(VfsApprovalReplayCache::default()),
+            actor: None,
+        }
+    }
+
+    pub fn with_approval_signer(mut self, signer: VfsApprovalSigner) -> Self {
+        self.approval_signer = signer;
+        self
+    }
+
+    pub fn with_actor(mut self, actor: impl Into<String>) -> Self {
+        self.actor = Some(actor.into());
+        self
+    }
+
+    /// Returns the underlying `HttpUpstreamSession` when backed by Streamable HTTP.
+    pub fn http_session(&self) -> Option<Arc<HttpUpstreamSession>> {
+        match self.transport.as_ref() {
+            RemoteMcpTransport::Http(h) => Some(h.clone()),
+            RemoteMcpTransport::Stdio(_) => None,
         }
     }
 
@@ -906,9 +1219,9 @@ impl VfsBackend for RemoteMcpVfsBackend {
             global_vfs_metrics()
                 .remote_requests_total
                 .fetch_add(1, Ordering::Relaxed);
-            tokio::task::spawn_blocking(move || match transport.as_ref() {
+            match transport.as_ref() {
                 RemoteMcpTransport::Http(http) => {
-                    let raw_tools = http.fetch_raw_tools()?;
+                    let raw_tools = http.fetch_raw_tools_async().await?;
                     {
                         let mut ann_map = tool_annotations.lock().unwrap();
                         for t in &raw_tools {
@@ -917,8 +1230,12 @@ impl VfsBackend for RemoteMcpVfsBackend {
                             }
                         }
                     }
-                    let raw_resources = expand_http_directories(http, http.fetch_raw_resources()?);
-                    let raw_skills = http.fetch_skills()?;
+                    let raw_resources = expand_http_directories_async(
+                        http,
+                        http.fetch_raw_resources_async().await?,
+                    )
+                    .await;
+                    let raw_skills = http.fetch_skills_async().await?;
                     let mut skills = Vec::new();
                     for sk in raw_skills {
                         let uri = sk
@@ -933,7 +1250,8 @@ impl VfsBackend for RemoteMcpVfsBackend {
                             .and_then(|v| v.as_array())
                             .cloned()
                             .unwrap_or_default();
-                        let expanded_resources = expand_http_directories(http, initial_resources);
+                        let expanded_resources =
+                            expand_http_directories_async(http, initial_resources).await;
                         let resources = expanded_resources.iter().map(to_vfs_json).collect();
                         skills.push(SkillEntry {
                             uri,
@@ -948,63 +1266,66 @@ impl VfsBackend for RemoteMcpVfsBackend {
                     })
                 }
                 RemoteMcpTransport::Stdio(stdio) => {
-                    let tools_res = stdio.call_rpc("tools/list", JsonValue::object())?;
-                    let raw_tools = tools_res
-                        .get("tools")
-                        .and_then(|v| v.as_array())
-                        .cloned()
-                        .unwrap_or_default();
-                    {
-                        let mut ann_map = tool_annotations.lock().unwrap();
-                        for t in &raw_tools {
-                            if let Some(name) = t.get("name").and_then(|v| v.as_str()) {
-                                ann_map.insert(name.to_string(), annotation_mutation_hint(t));
+                    let stdio = stdio.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let tools_res = stdio.call_rpc("tools/list", JsonValue::object())?;
+                        let raw_tools = tools_res
+                            .get("tools")
+                            .and_then(|v| v.as_array())
+                            .cloned()
+                            .unwrap_or_default();
+                        {
+                            let mut ann_map = tool_annotations.lock().unwrap();
+                            for t in &raw_tools {
+                                if let Some(name) = t.get("name").and_then(|v| v.as_str()) {
+                                    ann_map.insert(name.to_string(), annotation_mutation_hint(t));
+                                }
                             }
                         }
-                    }
-                    let tools = raw_tools.iter().map(to_vfs_json).collect();
-                    let resources = stdio
-                        .call_rpc("resources/list", JsonValue::object())
-                        .ok()
-                        .and_then(|r| {
-                            r.get("resources")
-                                .and_then(|v| v.as_array())
-                                .map(|a| a.iter().map(to_vfs_json).collect())
-                        })
-                        .unwrap_or_default();
-                    let mut skills = Vec::new();
-                    if let Ok(sk_res) = stdio.call_rpc("skills/list", JsonValue::object()) {
-                        if let Some(arr) = sk_res.get("skills").and_then(|v| v.as_array()) {
-                            for sk in arr {
-                                let uri = sk
-                                    .get("uri")
-                                    .or_else(|| sk.get("entryUri"))
-                                    .and_then(|v| v.as_str())
-                                    .unwrap_or("")
-                                    .to_string();
-                                let frontmatter = sk.get("frontmatter").map(to_vfs_json);
-                                let sk_resources = sk
-                                    .get("resources")
+                        let tools = raw_tools.iter().map(to_vfs_json).collect();
+                        let resources = stdio
+                            .call_rpc("resources/list", JsonValue::object())
+                            .ok()
+                            .and_then(|r| {
+                                r.get("resources")
                                     .and_then(|v| v.as_array())
                                     .map(|a| a.iter().map(to_vfs_json).collect())
-                                    .unwrap_or_default();
-                                skills.push(SkillEntry {
-                                    uri,
-                                    frontmatter,
-                                    resources: sk_resources,
-                                });
+                            })
+                            .unwrap_or_default();
+                        let mut skills = Vec::new();
+                        if let Ok(sk_res) = stdio.call_rpc("skills/list", JsonValue::object()) {
+                            if let Some(arr) = sk_res.get("skills").and_then(|v| v.as_array()) {
+                                for sk in arr {
+                                    let uri = sk
+                                        .get("uri")
+                                        .or_else(|| sk.get("entryUri"))
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                        .to_string();
+                                    let frontmatter = sk.get("frontmatter").map(to_vfs_json);
+                                    let sk_resources = sk
+                                        .get("resources")
+                                        .and_then(|v| v.as_array())
+                                        .map(|a| a.iter().map(to_vfs_json).collect())
+                                        .unwrap_or_default();
+                                    skills.push(SkillEntry {
+                                        uri,
+                                        frontmatter,
+                                        resources: sk_resources,
+                                    });
+                                }
                             }
                         }
-                    }
-                    Ok(CatalogSnapshot {
-                        tools,
-                        resources,
-                        skills,
+                        Ok(CatalogSnapshot {
+                            tools,
+                            resources,
+                            skills,
+                        })
                     })
+                    .await
+                    .map_err(|e| format!("spawn_blocking join error: {e}"))?
                 }
-            })
-            .await
-            .map_err(|e| format!("spawn_blocking join error: {e}"))?
+            }
         })
     }
 
@@ -1023,17 +1344,21 @@ impl VfsBackend for RemoteMcpVfsBackend {
             global_vfs_metrics()
                 .remote_requests_total
                 .fetch_add(1, Ordering::Relaxed);
-            tokio::task::spawn_blocking(move || {
-                let res = match transport.as_ref() {
-                    RemoteMcpTransport::Http(http) => http.read_resource(&uri_owned)?,
-                    RemoteMcpTransport::Stdio(stdio) => {
-                        stdio.call_rpc("resources/read", json!({ "uri": uri_owned }))?
-                    }
-                };
-                decode_mcp_resource_result(&res)
-            })
-            .await
-            .map_err(|e| format!("spawn_blocking join error: {e}"))?
+            match transport.as_ref() {
+                RemoteMcpTransport::Http(http) => {
+                    let res = http.read_resource_async(&uri_owned).await?;
+                    decode_mcp_resource_result(&res)
+                }
+                RemoteMcpTransport::Stdio(stdio) => {
+                    let stdio = stdio.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let res = stdio.call_rpc("resources/read", json!({ "uri": uri_owned }))?;
+                        decode_mcp_resource_result(&res)
+                    })
+                    .await
+                    .map_err(|e| format!("spawn_blocking join error: {e}"))?
+                }
+            }
         })
     }
 
@@ -1042,6 +1367,10 @@ impl VfsBackend for RemoteMcpVfsBackend {
         let sem = self.concurrency.clone();
         let policy = self.mutation_policy;
         let tool_annotations = self.tool_annotations.clone();
+        let scope_label = self.name.clone();
+        let approval_signer = self.approval_signer.clone();
+        let replay_cache = self.approval_replay_cache.clone();
+        let expected_actor = self.actor.clone();
         Box::pin(async move {
             let mut args = from_vfs_json(&req.arguments);
             if !args.is_object() {
@@ -1069,19 +1398,32 @@ impl VfsBackend for RemoteMcpVfsBackend {
                         ));
                     }
                     VfsMutationPolicy::RequireApproval => {
-                        let approved = args
+                        let token_opt = args
                             .get("_approval_token")
                             .and_then(|v| v.as_str())
-                            .map(|s| !s.trim().is_empty())
-                            .unwrap_or(false);
-                        if !approved {
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let Some(token) = token_opt else {
                             global_vfs_metrics()
                                 .mutation_denials_total
                                 .fetch_add(1, Ordering::Relaxed);
                             return Err(format!(
-                                "APPROVAL_REQUIRED: VFS mutation policy 'require-approval' blocked remote mutating tool '{}'",
+                                "APPROVAL_REQUIRED: VFS mutation policy 'require-approval' blocked remote mutating tool '{}' (obtain a signed _approval_token via `omni fs approve` or `POST /api/v1/vfs/approve`)",
                                 req.name
                             ));
+                        };
+                        if let Err(reason) = approval_signer.verify(
+                            token,
+                            &scope_label,
+                            &req.name,
+                            &args,
+                            expected_actor.as_deref(),
+                            &replay_cache,
+                        ) {
+                            global_vfs_metrics()
+                                .mutation_denials_total
+                                .fetch_add(1, Ordering::Relaxed);
+                            return Err(reason);
                         }
                     }
                 }
@@ -1102,36 +1444,41 @@ impl VfsBackend for RemoteMcpVfsBackend {
                 .fetch_add(1, Ordering::Relaxed);
             let tool_name = req.name;
             let timeout_ms = req.timeout.map(|d| d.as_millis() as u64);
-            tokio::task::spawn_blocking(move || {
-                let res = match transport.as_ref() {
-                    RemoteMcpTransport::Http(http) => {
-                        http.call_tool_no_reinit(&tool_name, &args)?
-                    }
-                    RemoteMcpTransport::Stdio(stdio) => {
-                        stdio.call_tool_with_timeout(&tool_name, &args, timeout_ms)?
-                    }
-                };
-                let mut out = format_mcp_tool_result(&res);
-                if let Some(fields) = projection {
-                    if out.status == ToolStatus::Json {
-                        if let Ok(parsed) = JsonValue::parse(&String::from_utf8_lossy(&out.bytes)) {
-                            let projected =
-                                ResponseProjectionEngine::apply_projection(&parsed, Some(&fields));
-                            out.bytes = projected.to_string_compact().into_bytes();
-                        }
+            let res = match transport.as_ref() {
+                RemoteMcpTransport::Http(http) => {
+                    http.call_tool_no_reinit_with_timeout_async(&tool_name, &args, timeout_ms)
+                        .await?
+                }
+                RemoteMcpTransport::Stdio(stdio) => {
+                    let stdio = stdio.clone();
+                    tokio::task::spawn_blocking(move || {
+                        stdio.call_tool_with_timeout(&tool_name, &args, timeout_ms)
+                    })
+                    .await
+                    .map_err(|e| format!("spawn_blocking join error: {e}"))??
+                }
+            };
+            let mut out = format_mcp_tool_result(&res);
+            if let Some(fields) = projection {
+                if out.status == ToolStatus::Json {
+                    if let Ok(parsed) = JsonValue::parse(&String::from_utf8_lossy(&out.bytes)) {
+                        let projected =
+                            ResponseProjectionEngine::apply_projection(&parsed, Some(&fields));
+                        out.bytes = projected.to_string_compact().into_bytes();
                     }
                 }
-                Ok(out)
-            })
-            .await
-            .map_err(|e| format!("spawn_blocking join error: {e}"))?
+            }
+            Ok(out)
         })
     }
 }
 
-/// Expands `inode/directory` entries returned by remote MCP servers via paginated
+/// Expands `inode/directory` entries returned by remote MCP servers via native async paginated
 /// `resources/directory/read`, bounded against cycles and runaway trees.
-fn expand_http_directories(http: &HttpUpstreamSession, initial: Vec<JsonValue>) -> Vec<JsonValue> {
+async fn expand_http_directories_async(
+    http: &HttpUpstreamSession,
+    initial: Vec<JsonValue>,
+) -> Vec<JsonValue> {
     const MAX_DIR_EXPANSIONS: usize = 64;
     let mut out = Vec::with_capacity(initial.len());
     let mut queue: VecDeque<String> = VecDeque::new();
@@ -1155,7 +1502,7 @@ fn expand_http_directories(http: &HttpUpstreamSession, initial: Vec<JsonValue>) 
             break;
         }
         expansions += 1;
-        if let Ok(children) = http.read_resource_directory(&dir_uri) {
+        if let Ok(children) = http.read_resource_directory_async(&dir_uri).await {
             for child in children {
                 let is_dir =
                     child.get("mimeType").and_then(|v| v.as_str()) == Some("inode/directory");
@@ -1191,7 +1538,7 @@ fn decode_mcp_resource_result(result: &JsonValue) -> Result<ResourcePayload, Str
         });
     }
     if let Some(blob) = contents.get("blob").and_then(|v| v.as_str()) {
-        let bytes = decode_base64(blob)?;
+        let bytes = crate::models::decode_base64_standard(blob)?;
         return Ok(ResourcePayload {
             bytes,
             mime,
@@ -1244,31 +1591,4 @@ fn format_mcp_tool_result(result: &JsonValue) -> ToolOutput {
         bytes: result.to_string_compact().into_bytes(),
         status: ToolStatus::Json,
     }
-}
-
-fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(input.len() * 3 / 4);
-    let mut buf = 0u32;
-    let mut bits = 0u8;
-    for b in input.bytes() {
-        if b.is_ascii_whitespace() || b == b'=' {
-            continue;
-        }
-        let val = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' | b'-' => 62,
-            b'/' | b'_' => 63,
-            _ => return Err(format!("Invalid base64 byte: {}", b)),
-        };
-        buf = (buf << 6) | u32::from(val);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((buf >> bits) as u8);
-            buf &= (1 << bits) - 1;
-        }
-    }
-    Ok(out)
 }

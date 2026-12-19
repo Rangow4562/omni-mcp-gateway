@@ -353,6 +353,14 @@ impl OmniConfig {
 
 static GLOBAL_CONFIG: OnceLock<RwLock<OmniConfig>> = OnceLock::new();
 
+/// Returns the already-initialized global `OmniConfig` without triggering
+/// `OmniConfig::from_env()` or creating `data_dir` on disk.
+pub fn try_get_config() -> Option<OmniConfig> {
+    GLOBAL_CONFIG
+        .get()
+        .and_then(|lock| lock.read().ok().map(|guard| guard.clone()))
+}
+
 pub fn get_config() -> OmniConfig {
     let lock = GLOBAL_CONFIG.get_or_init(|| {
         let cfg = OmniConfig::from_env();

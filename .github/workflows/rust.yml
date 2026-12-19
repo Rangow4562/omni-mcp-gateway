@@ -36,3 +36,91 @@ jobs:
     - name: Run Linux omni-virtiofs vhost_user tests
       if: matrix.os == 'ubuntu-latest'
       run: cargo test -p omni-virtiofs --test vhost_user --verbose
+
+  postgres-live:
+    name: Live PostgreSQL 16 Integration
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: omni
+          POSTGRES_PASSWORD: omni
+          POSTGRES_DB: omni_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+    - uses: actions/checkout@v4
+    - name: Wait for PostgreSQL
+      run: |
+        for i in $(seq 1 30); do
+          pg_isready -h 127.0.0.1 -p 5432 -U omni -d omni_ci && break
+          sleep 1
+        done
+    - name: Run live PostgreSQL integration tests
+      env:
+        OMNI_DATABASE_URL: postgres://omni:omni@127.0.0.1:5432/omni_ci?sslmode=disable
+      run: cargo test --features "storage-postgres,tls-rustls" --test postgres_live_tests -- --ignored --nocapture
+
+  helm-k8s-lint:
+    name: Helm & Kubernetes Manifest Lint
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - uses: azure/setup-helm@v4
+    - uses: azure/setup-kubectl@v4
+    - name: Lint Helm chart
+      run: helm lint deploy/helm/omni-mcp
+    - name: Render Helm templates across all cloud presets
+      run: |
+        set -e
+        for preset in values-aws-eks.yaml values-gcp-gke.yaml values-azure-aks.yaml values-self-hosted.yaml; do
+          echo "=== Rendering $preset ==="
+          helm template omni-ci deploy/helm/omni-mcp -f "deploy/helm/omni-mcp/$preset" > /dev/null
+        done
+    - name: Validate Kustomize overlays
+      run: |
+        set -e
+        for overlay in keycloak workos-authkit okta-auth0 builtin-oauth-as; do
+          echo "=== Kustomizing $overlay ==="
+          kubectl kustomize "deploy/k8s/overlays/$overlay" > /dev/null
+        done
+
+  docker-smoke:
+    name: Docker Build & Runtime Smoke Test
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v4
+    - uses: docker/setup-buildx-action@v3
+    - name: Build production Docker image
+      run: docker build -t omni-mcp:ci .
+    - name: Verify CLI version
+      run: docker run --rm --entrypoint omni omni-mcp:ci --version
+    - name: Verify unauthenticated 0.0.0.0 bind rejection
+      run: |
+        set +e
+        docker run --rm -e OMNI_HOST=0.0.0.0 -e OMNI_ENV=production omni-mcp:ci 8080
+        rc=$?
+        set -e
+        if [ "$rc" -eq 0 ]; then
+          echo "Expected non-zero exit when binding 0.0.0.0 without OMNI_AUTH_SECRET"
+          exit 1
+        fi
+    - name: Run authenticated container smoke checks (/healthz, /readyz)
+      run: |
+        set -e
+        cid=$(docker run -d -p 18080:8080 -e OMNI_AUTH_SECRET=ci-smoke-secret -e OMNI_ENV=production omni-mcp:ci 8080)
+        trap "docker rm -f $cid >/dev/null 2>&1 || true" EXIT
+        for i in $(seq 1 30); do
+          if curl -fsS http://127.0.0.1:18080/healthz >/dev/null 2>&1; then
+            break
+          fi
+          sleep 1
+        done
+        curl -fsS http://127.0.0.1:18080/healthz
+        curl -fsS http://127.0.0.1:18080/readyz

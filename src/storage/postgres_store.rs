@@ -191,16 +191,12 @@ impl PgWireConnection {
                 Ok(()) if reply[0] == b'S' => {
                     #[cfg(feature = "tls-rustls")]
                     {
-                        let mut roots = rustls::RootCertStore::empty();
-                        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-                        let cfg = rustls::ClientConfig::builder()
-                            .with_root_certificates(roots)
-                            .with_no_client_auth();
+                        let cfg = crate::upstream::http::default_tls_client_config();
                         let server_name = rustls::pki_types::ServerName::try_from(dsn.host.clone())
                             .map_err(|e| {
                                 format!("Invalid Postgres TLS SNI '{}': {}", dsn.host, e)
                             })?;
-                        let conn = rustls::ClientConnection::new(Arc::new(cfg), server_name)
+                        let conn = rustls::ClientConnection::new(cfg, server_name)
                             .map_err(|e| format!("Postgres TLS init failed: {}", e))?;
                         PgTransport::Tls(Box::new(rustls::StreamOwned::new(conn, tcp)))
                     }

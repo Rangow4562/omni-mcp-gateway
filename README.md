@@ -15,7 +15,7 @@
 <p>
   <a href="#why-omnimcp">Why</a> ·
   <a href="#installation-across-all-operating-systems">Quick start & OS binaries</a> ·
-  <a href="#release-evolution-v40--v70">What's new in v7.0</a> ·
+  <a href="#release-evolution-v40--v75">What's new in v7.5</a> ·
   <a href="#architecture-diagram">Architecture</a> ·
   <a href="#authoritative-json-rpc-20-error-code-contract--320xx-table">Error contract</a> ·
   <a href="#available-endpoints--apis">Endpoints & tools</a> ·
@@ -26,7 +26,7 @@
 
 </div>
 
-**OmniMCP** (`omni-mcp` `v7.0.0` — *Full 2026 MCP Stack, Unified OAuth 2.1/EMA, Chunked File Downloads & Wasm Write ABI, MCP Apps, Token Savings ROI & Multi-Cloud Kubernetes*) is a high-performance **Rust** Model Context Protocol (MCP) management platform and runtime gateway. It unifies external stdio/HTTP MCP fleets, Virtual Tool Groups, OpenAPI/Protobuf/Thrift services, and an in-process **Code Mode** sandbox behind one governed, sub-millisecond gateway.
+**OmniMCP** (`omni-mcp` `v7.5.0` — *Keyless Multi-Cloud Workload Identity, Wasm ABI v3 Policy Hooks, Automated Git/OCI Skill Sync, Live Linux FUSE/virtio-fs & Cross-Platform WebDAV VFS, Real `2026-07-28` SSE Push & Full-Stack CI Gate*) is a high-performance **Rust** Model Context Protocol (MCP) management platform and runtime gateway. It unifies external stdio/HTTP MCP fleets, Virtual Tool Groups, OpenAPI/Protobuf/Thrift services, and an in-process **Code Mode** sandbox behind one governed, sub-millisecond gateway.
 
 - **Unified External MCP Fleet & Tool Groups.** Supervise external stdio (`crates/omni-process-guard`) and HTTP/HTTPS (`rustls`) MCP servers with live SSE telemetry, health checks, and scoped Virtual Tool Groups in the React/Vite Fleet & Studio UI.
 - **Native Code Mode (`codemode`) & Wasm Sandbox.** Compiles tool schemas into compact `declare namespace codemode` TypeScript `.d.ts` definitions ($65\%\text{–}95\%$ token compression) and executes procedural scripts in an in-process AST VM ($\sim 100\ \mu\text{s}$) or `wasmi` WebAssembly sandbox with resumable WAL approval gates.
@@ -40,7 +40,7 @@
 
 Raw multi-server MCP setups degrade quickly as tool counts grow:
 
-| ❌ Connecting raw MCP servers directly | ✅ Routing through OmniMCP (`v7.0.0`) |
+| ❌ Connecting raw MCP servers directly | ✅ Routing through OmniMCP (`v7.5.0`) |
 | :--- | :--- |
 | Loads thousands of flat JSON schemas into every prompt, burning context tokens | Compiles schemas into compact `.d.ts` definitions and pre-injects top-$K$ via Okapi BM25 ($k_1 = 1.2, b = 0.75$) |
 | Forces slow multi-turn tool ping-pong for filtering, joins, and loops | Executes procedural `codemode` scripts with SSA auto-parallelization (`Stmt::ParallelWave`) and vectorized `PhysicalExpr` columnar pushdown |
@@ -64,9 +64,30 @@ Raw multi-server MCP setups degrade quickly as tool counts grow:
 
 ---
 
-## Release Evolution (`v4.0` → `v7.0`)
+## Release Evolution (`v4.0` → `v7.5`)
 
 <details open>
+<summary><strong>🚀 Version 7.5 — Keyless Multi-Cloud Workload Identity, Wasm ABI v3 Policy Hooks, Git/OCI Skill Sync, Live FUSE3/virtio-fs & WebDAV VFS, Native Async HTTP & SSE Push</strong></summary>
+
+- **Keyless Multi-Cloud Workload Identity & Helm `ServiceAccount` (`P1-5`)**: Upgraded `http_blob_exchange_ssrf_checked()` (response headers, RFC 9112 chunked decoding, SSRF-checked cross-origin redirects stripping `Authorization`/`Cookie`), `CachedCredential<T>` (300s skew), **AWS** (EKS Pod Identity + IRSA STS `AssumeRoleWithWebIdentity` + SigV4 `x-amz-security-token`), **GCP** (auto-refreshing SA JWT + GKE Metadata Server), **Azure** (AKS `AZURE_FEDERATED_TOKEN_FILE` → Entra Bearer), Helm `templates/serviceaccount.yaml`, and Kustomize `deploy/k8s/base/`.
+- **Wasm ABI v3 Data-Plane Policy Hooks (`P2-9`)**: Pure side-effect-free `omni::now_epoch_ms()` hooks (`PreToolCall` / `PostToolResult`, `allow` / `deny` / `mutate`, 50k fuel / 4 MiB default) enforced across direct MCP, `omni_execute_tool`, and nested Wasm `omni::call_tool` callbacks, with policy-generation cache salting and `GET/POST/DELETE /api/v1/wasm-hooks` (`AuthRole::Admin`).
+- **Automated Git & OCI v1.1 Skill Sync Daemon (`P2-10`)**: Piggybacks on `AutoSyncScheduler::tick`; `OMNI_SKILL_SYNC_SOURCES` + `GET/POST/DELETE /api/v1/skills/sources` & `POST /api/v1/skills/sources/{id}/sync`; SSRF-checked `git --depth=1` with hardened `GIT_CONFIG_*` auth and pure-Rust OCI v1.1 client with Kraft-checked DEFLATE, PAX/GNU tar extraction, and SHA-256 verification.
+- **Native Async `tokio`+`rustls` HTTP, `2026-07-28` SSE Push & Dynamic `--watch-catalog` (`P1-7`, `P1-6`, `P0-4`)**: Shared `OnceLock<Arc<rustls::ClientConfig>>` across all 3 TLS client sites, `#![forbid(unsafe_code)]` `AsyncClientTlsStream`, real `subscriptions/listen` SSE push with `Last-Event-ID` replay & capped `SubscriptionRegistry` (`1024` URIs/scope) across `/omni/mcp`, `/groups/<slug>/mcp`, and `/<service>/mcp`, and atomic `Vfs::reload()` with stable `ino_to_idx` remapping.
+- **Live Linux FUSE 7.31 / `vhost-user` `virtio-fs`, Loopback WebDAV, Crypto VFS Approvals & Binary Skills (`P0-1`, `P0-2`, `P0-3`, `P1-8`, `P2-11`)**: Shared 16-opcode `fuse_wire.rs` + inline 4 KiB `_IOW`/`_IOWR` ioctls, live `/dev/fuse` loop & split-virtqueue worker (`REPLY_ACK`, `fstat` backing guard, cycle-safe descriptor walk), macOS/Windows read-only loopback WebDAV (`omni fs serve-webdav`), HMAC-SHA256 `VfsApprovalSigner` (`POST /api/v1/vfs/approve`, `omni fs approve`), zero-FS-side-effect remote CLI with IPv6/SSRF hardening, and binary SEP-2640 skill attachments (`is_binary`, MCP `"blob"`).
+- **Full-Stack CI Gate (`P2-12`)**: Parallel `postgres-live` (Postgres 16), `helm-k8s-lint` (`helm lint`, 4 cloud presets, 4 Kustomize overlays), and `docker-smoke` jobs in `.github/workflows/rust.yml`.
+
+</details>
+
+<details>
+<summary><strong>🚀 Version 7.1 — POSIX Virtual Filesystem (`mcpfs` / `omni-vfs`), Dual Governance Backends & `2026-07-28` Wire Parity</strong></summary>
+
+- **Pure-Safe `crates/omni-vfs` & Dual Backends**: `#![forbid(unsafe_code)]`, Edition 2021, zero-OpenSSL VFS core with lossless `uri_path`/`Tree::merge`, 64 MiB catalog budget, 16 MiB single-flight LRU/TTL cache, non-shadowing `--omni-project`, in-process `OmniGatewayVfsBackend`, and hardened `RemoteMcpVfsBackend`.
+- **Cross-Platform `omni fs` CLI & Target-Gated Linux Crates**: `omni fs {tree, ls, cat, xattr, search, exec, export}`, `GET /api/v1/vfs/tree`, `omni_vfs_*` Prometheus metrics, root `NOTICE` (`Copyright 2026, OpenAI`), and isolated `crates/omni-vfs-ioctl`, `crates/omni-fusefs`, and `crates/omni-virtiofs` crates.
+- **Streamable HTTP & SEP-2640 Wire Reconciliation**: Aligned `skills/list` & `resources/directory/read` across `/omni/mcp` and `/<service>/mcp`, unified `OMNI_REQUIRE_MCP_AUTH` across `GET`/`POST`/`DELETE`, `202` notifications, `Mcp-Session-Id`, `204` `DELETE`, and `405` on SSE-only `GET`.
+
+</details>
+
+<details>
 <summary><strong>🚀 Version 7.0 — Full 2026 MCP Stack, Unified OAuth 2.1/EMA, Chunked Downloads & Wasm Write ABI, MCP Apps, Token ROI & Multi-Cloud K8s</strong></summary>
 
 - **RFC 9728 Path-Scoped Discovery, Unified OAuth 2.1 / EMA (ID-JAG) & Built-In AS**: Prefix-aware `/.well-known/oauth-protected-resource[/*]`, absolute `WWW-Authenticate` `resource_metadata`, `GET /.well-known/oauth-authorization-server` (RFC 8414), `POST /oauth/token` RFC 7523 `jwt-bearer` (`client_secret_post` + `private_key_jwt`), RFC 9207 `iss` callback validation, and optional `--features builtin-oauth-as` (PKCE `S256`, CIMD, optional DCR, refresh rotation, `ChaCha20-Poly1305` encrypted `omni_oauth_as_tokens`).
@@ -165,7 +186,7 @@ npx -y @rangow2260/omni-mcp aifx mcp simulate --code "const res = await codemode
 
 ### 2. Native Pre-Built Binaries by Operating System
 
-All binaries (plus `omni-*`, `aifx-*`, `omni-fs-helper-*`, `omni-mcp-skills-and-plugins-v7.1.0.{tar.gz,zip}`, Cargo SBOMs, and `SHA256SUMS`) are published on the [v7.1.0 GitHub Release](https://github.com/Rangow4562/omni-mcp-gateway/releases/tag/v7.1.0):
+All binaries (plus `omni-*`, `aifx-*`, `omni-fs-helper-*`, `omni-mcp-skills-and-plugins-v7.5.0.{tar.gz,zip}`, Cargo SBOMs, and `SHA256SUMS`) are published on the [v7.5.0 GitHub Release](https://github.com/Rangow4562/omni-mcp-gateway/releases/tag/v7.5.0):
 
 | Operating System | Architecture | Target Triple | Release Binary Asset |
 | :--- | :--- | :--- | :--- |
@@ -179,41 +200,41 @@ All binaries (plus `omni-*`, `aifx-*`, `omni-fs-helper-*`, `omni-mcp-skills-and-
 #### 🍎 macOS (Apple Silicon & Intel)
 ```bash
 # Apple Silicon (ARM64)
-curl -fL https://github.com/Rangow4562/omni-mcp-gateway/releases/download/v7.1.0/omni-gateway-darwin-arm64 -o omni-gateway
+curl -fL https://github.com/Rangow4562/omni-mcp-gateway/releases/download/v7.5.0/omni-gateway-darwin-arm64 -o omni-gateway
 chmod +x omni-gateway && ./omni-gateway --stdio
 
 # Intel (x64)
-curl -fL https://github.com/Rangow4562/omni-mcp-gateway/releases/download/v7.1.0/omni-gateway-darwin-x64 -o omni-gateway
+curl -fL https://github.com/Rangow4562/omni-mcp-gateway/releases/download/v7.5.0/omni-gateway-darwin-x64 -o omni-gateway
 chmod +x omni-gateway && ./omni-gateway --stdio
 ```
 
 #### 🐧 Linux (`x86_64` & ARM64)
 ```bash
 # Linux x64
-curl -fL https://github.com/Rangow4562/omni-mcp-gateway/releases/download/v7.1.0/omni-gateway-linux-x64 -o omni-gateway
+curl -fL https://github.com/Rangow4562/omni-mcp-gateway/releases/download/v7.5.0/omni-gateway-linux-x64 -o omni-gateway
 chmod +x omni-gateway && ./omni-gateway --stdio
 
 # Linux ARM64
-curl -fL https://github.com/Rangow4562/omni-mcp-gateway/releases/download/v7.1.0/omni-gateway-linux-arm64 -o omni-gateway
+curl -fL https://github.com/Rangow4562/omni-mcp-gateway/releases/download/v7.5.0/omni-gateway-linux-arm64 -o omni-gateway
 chmod +x omni-gateway && ./omni-gateway --stdio
 ```
 
 #### 🪟 Windows (PowerShell — x64 & ARM64)
 ```powershell
 # Windows x64
-Invoke-WebRequest -Uri "https://github.com/Rangow4562/omni-mcp-gateway/releases/download/v7.1.0/omni-gateway-win32-x64.exe" -OutFile "omni-gateway.exe"
+Invoke-WebRequest -Uri "https://github.com/Rangow4562/omni-mcp-gateway/releases/download/v7.5.0/omni-gateway-win32-x64.exe" -OutFile "omni-gateway.exe"
 .\omni-gateway.exe --stdio
 
 # Windows ARM64
-Invoke-WebRequest -Uri "https://github.com/Rangow4562/omni-mcp-gateway/releases/download/v7.1.0/omni-gateway-win32-arm64.exe" -OutFile "omni-gateway.exe"
+Invoke-WebRequest -Uri "https://github.com/Rangow4562/omni-mcp-gateway/releases/download/v7.5.0/omni-gateway-win32-arm64.exe" -OutFile "omni-gateway.exe"
 .\omni-gateway.exe --stdio
 ```
 
 #### 🐳 Docker & Build from Source
 ```bash
-# Docker (production container with UI & full v7.1.0 feature set)
-docker build -t omni-mcp:v7.1.0 .
-docker run --rm -e OMNI_AUTH_SECRET="your-secret" -p 8080:8080 omni-mcp:v7.1.0
+# Docker (production container with UI & full v7.5.0 feature set)
+docker build -t omni-mcp:v7.5.0 .
+docker run --rm -e OMNI_AUTH_SECRET="your-secret" -p 8080:8080 omni-mcp:v7.5.0
 
 # Build from source (Any OS with Rust 1.75+)
 cargo build --release --locked --features "os-csprng,tls-rustls,async-runtime,storage-sqlite,storage-postgres,sandbox-wasm,process-containment,transport-http,transport-grpc"
@@ -363,11 +384,11 @@ All gateway, discovery, and Code Mode error states map to compiler-checked const
 
 <p align="center">
   <a href="https://htmlpreview.github.io/?https://github.com/Rangow4562/omni-mcp-gateway/blob/main/docs/omnimcp-architecture.html">
-    <img src="assets/architecture.gif" alt="OmniMCP v7.0.0 Architecture Diagram — Click to open interactive architecture map" width="100%" />
+    <img src="assets/architecture.gif" alt="OmniMCP v7.5.0 Architecture Diagram — Click to open interactive architecture map" width="100%" />
   </a>
 </p>
 
-> **Interactive diagram**: open [docs/omnimcp-architecture.html](https://github.com/Rangow4562/omni-mcp-gateway/blob/main/docs/omnimcp-architecture.html) (or [view live interactive page](https://htmlpreview.github.io/?https://github.com/Rangow4562/omni-mcp-gateway/blob/main/docs/omnimcp-architecture.html)) — a self-contained interactive `v7.0.0` map of the gateway with guided views for **Primary request path**, **Control plane & HA state**, **Code Mode**, and **New in v7.0.0** (RFC 9728/9207 discovery, OAuth 2.1 AS, 256 KiB chunked downloads, Wasm ABI v2 write path, MCP Apps, and Token ROI).
+> **Interactive diagram**: open [docs/omnimcp-architecture.html](https://github.com/Rangow4562/omni-mcp-gateway/blob/main/docs/omnimcp-architecture.html) (or [view live interactive page](https://htmlpreview.github.io/?https://github.com/Rangow4562/omni-mcp-gateway/blob/main/docs/omnimcp-architecture.html)) — a self-contained interactive map of the gateway with guided views for **Primary request path**, **Control plane & HA state**, **Code Mode**, and **omni-vfs / `2026-07-28` surfaces**.
 
 ```
                     AI Agents / LLMs / Shell Coding Agents
@@ -453,16 +474,16 @@ All gateway, discovery, and Code Mode error states map to compiler-checked const
 - **OpenAPI `3.1.0` Schema & Live SSE**: `GET /openapi.json`, `GET /api/v1/events`
 - **Canonical `/api/v1/*` Control Plane, Skills, Tasks, Files, Wasm & Telemetry APIs**:
   - **`Agent` role**: `/api/v1/servers`, `/api/v1/stats`, `/api/v1/vfs/tree`, `/api/v1/codemode/eval`, `/api/v1/skills` (GET), `/api/v1/plugin/manifest` (GET), `/api/v1/files/upload/{upload_id}` (PUT/POST), `/api/v1/files/download/{file_id}` (GET 256 KiB chunked streaming)
-- **Virtual Filesystem CLI & Linux Mounts (`v7.1.0`)**: `omni fs {tree, ls, cat, xattr, search, exec, export}` (cross-platform), `omni mount <dir>` (Linux FUSE3, default `require-approval`), `omni virtiofs <sock>` (Linux vhost-user `virtio-fs`, default `deny`), `OMNI_VFS_*` config knobs, and Prometheus `omni_vfs_*` metrics on `/metrics`.
+- **Virtual Filesystem CLI & Mounts (`v7.1.0`–`v7.5.0`)**: `omni fs {tree, ls, cat, xattr, search, exec, approve, export, serve-webdav}` (cross-platform), `omni mount <dir>` (Linux FUSE3, default `require-approval`), `omni virtiofs <sock>` (Linux vhost-user `virtio-fs`, default `deny`), `--watch-catalog`, `OMNI_VFS_*` config knobs, and Prometheus `omni_vfs_*` metrics on `/metrics`.
   - **`Operator` role**: `/api/v1/telemetry/token-savings`, `/api/v1/tasks` (GET), `/api/v1/traces`, `/api/v1/audit`, `/api/v1/audit/verify`, `/api/v1/oauth/authorize/{server}`, `/api/v1/oauth/callback`
-  - **`Approver` role**: `/api/v1/codemode/suspended`, `/api/v1/codemode/resume`, `/api/v1/diffs/approve`
-  - **`Admin` role**: `/api/v1/skills` (POST/DELETE), `/api/v1/wasm-tools` (GET/POST), `/api/v1/tools/toggle_status`, `/api/v1/servers/toggle_status`, `/api/v1/tools/rollback`, `/api/v1/crawler/trigger`
+  - **`Approver` role**: `/api/v1/codemode/suspended`, `/api/v1/codemode/resume`, `/api/v1/diffs/approve`, `/api/v1/vfs/approve`
+  - **`Admin` role**: `/api/v1/skills` (POST/DELETE), `/api/v1/skills/sources`, `/api/v1/skills/sources/{id}` & `/api/v1/skills/sources/{id}/sync` (GET/POST/DELETE — automated Git & OCI v1.1 skill sync), `/api/v1/wasm-tools` (GET/POST), `/api/v1/wasm-hooks` & `/api/v1/wasm-hooks/{id}` (GET/POST/DELETE — Wasm ABI v3 `PreToolCall`/`PostToolResult` policy hooks), `/api/v1/tools/toggle_status`, `/api/v1/servers/toggle_status`, `/api/v1/tools/rollback`, `/api/v1/crawler/trigger`
 
 ---
 
 ## Remote HTTPS, Multi-Cloud Kubernetes & Any-IdP OAuth
 
-OmniMCP `v7.0.0` ships a **100% cloud-agnostic Kubernetes Helm chart** (`deploy/helm/omni-mcp/`) with ready-to-use values presets for **AWS EKS**, **GCP GKE**, **Azure AKS**, and **Self-Hosted Kubernetes** (k3s / OpenShift / bare-metal), supporting all 6 `FileBlobBackend` drivers (`s3`, `gcs`, `azure`, `postgres`, `http`, `local`) with Secret-backed credentials:
+OmniMCP `v7.5.0` ships a **100% cloud-agnostic Kubernetes Helm chart** (`deploy/helm/omni-mcp/`) with `ServiceAccount` keyless **Workload Identity** templates and ready-to-use values presets for **AWS EKS** (IRSA / EKS Pod Identity), **GCP GKE** (Workload Identity Federation), **Azure AKS** (Entra Workload Identity `azure.workload.identity/use: "true"`), and **Self-Hosted Kubernetes** (k3s / OpenShift / bare-metal), supporting all 6 `FileBlobBackend` drivers (`s3`, `gcs`, `azure`, `postgres`, `http`, `local`):
 
 ```bash
 # AWS EKS (S3 / R2 / MinIO blob backend)
@@ -617,4 +638,4 @@ See [`examples/mcp-configs/python_harness_agent.py`](examples/mcp-configs/python
 
 ## License
 
-Licensed under the Apache License, Version 2.0 ([LICENSE](LICENSE)). See [CHANGELOG.md](CHANGELOG.md) and [docs/RELEASE_v7.1.0.md](docs/RELEASE_v7.1.0.md) for release notes.
+Licensed under the Apache License, Version 2.0 ([LICENSE](LICENSE)). See [CHANGELOG.md](CHANGELOG.md) and [docs/RELEASE_v7.5.0.md](docs/RELEASE_v7.5.0.md) for release notes.

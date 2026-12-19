@@ -40,15 +40,15 @@
         "note": "Scripts run in the in-process VM and fan out to translated services."
       },
       {
-        "id": "v70-surfaces",
-        "label": "New in v7.0.0",
+        "id": "v71-surfaces",
+        "label": "New in v7.1.0",
         "focus": [
-          "security",
+          "clients",
+          "server",
           "files",
-          "codemode",
           "gateway"
         ],
-        "note": "RFC 9728/9207 discovery, OAuth 2.1 AS, 256 KiB chunked downloads, Wasm ABI v2 write path, MCP Apps."
+        "note": "omni-vfs POSIX VFS, omni fs CLI, Linux FUSE3/virtio-fs, dual governance backends, and 2026-07-28 wire parity."
       }
     ]
   },
@@ -57,7 +57,7 @@
       "id": "ui",
       "type": "frontend",
       "label": "Fleet & Studio UI",
-      "sublabel": "Studio v4 · MCP Apps · Token ROI",
+      "sublabel": "Studio v4 · MCP Apps · VFS Tree",
       "pos": [
         15,
         70
@@ -70,8 +70,8 @@
     {
       "id": "clients",
       "type": "external",
-      "label": "MCP Clients",
-      "sublabel": "Claude · Cursor · IDEs",
+      "label": "MCP Clients & VFS",
+      "sublabel": "Claude · omni fs · FUSE3/virtio-fs",
       "pos": [
         15,
         190
@@ -85,7 +85,7 @@
       "id": "server",
       "type": "backend",
       "label": "Gateway Server",
-      "sublabel": "HTTP · stdio · JSON-RPC 2.0",
+      "sublabel": "HTTP 2026-07-28 · stdio · VFS API",
       "pos": [
         215,
         215
@@ -100,7 +100,7 @@
       "id": "security",
       "type": "security",
       "label": "Security & OAuth 2.1",
-      "sublabel": "ABAC · RFC 9728/9207 · EMA/ID-JAG",
+      "sublabel": "ABAC · RFC 9728/9207 · VfsPolicy",
       "pos": [
         410,
         215
@@ -115,7 +115,7 @@
       "id": "gateway",
       "type": "backend",
       "label": "MCP Proxy Gateway",
-      "sublabel": "CoW routing · cache · breaker",
+      "sublabel": "CoW routing · RRF · EventBus",
       "pos": [
         605,
         215
@@ -173,7 +173,7 @@
       "id": "skills",
       "type": "backend",
       "label": "Skills Engine",
-      "sublabel": "curated + synthesized · SHA-256",
+      "sublabel": "skill:// URI · SHA-256 · inode/dir",
       "pos": [
         215,
         340
@@ -187,8 +187,8 @@
     {
       "id": "files",
       "type": "backend",
-      "label": "File Transfers",
-      "sublabel": "256 KiB chunks · s3/gcs/azure",
+      "label": "VFS & File Transfers",
+      "sublabel": "omni-vfs · 256 KiB · s3/gcs/azure",
       "pos": [
         410,
         340
@@ -306,7 +306,7 @@
       "id": "server-files",
       "from": "server",
       "to": "files",
-      "label": "chunked up/down"
+      "label": "VFS · chunked I/O"
     },
     {
       "id": "gateway-tasks",
@@ -320,27 +320,27 @@
       "dot": "cyan",
       "title": "Entry points & governance",
       "items": [
-        "HTTP :8080 or --stdio; unified 2026-07-28 capabilities with strict deprecation scoping",
-        "Path-scoped RFC 9728 discovery with absolute WWW-Authenticate resource_metadata",
-        "ABAC charter + elicitation policy, 16-shard rate limiting, DFA PII redaction, Merkle audit"
+        "HTTP :8080, --stdio, omni fs CLI; 2026-07-28 Streamable HTTP parity (202/204/405, Mcp-Session-Id)",
+        "Path-scoped RFC 9728 + OMNI_REQUIRE_MCP_AUTH across /omni/mcp, /groups/<slug>/mcp, /<service>/mcp",
+        "ABAC charter + VfsMutationPolicy, 16-shard rate limiting, DFA PII redaction, Merkle audit"
       ]
     },
     {
       "dot": "emerald",
       "title": "Identity, control plane & HA state",
       "items": [
-        "Always-on OAuth 2.1 EMA/ID-JAG (RFC 8414/7523): private_key_jwt, short-lived Bearer tokens",
-        "RFC 9207 iss-hardened callbacks; opt-in builtin-oauth-as with PKCE S256 and ChaCha20-Poly1305",
-        "CoW routing with canary, fallback, breakers; bounded PgWirePool and LISTEN/NOTIFY task dispatch"
+        "Always-on OAuth 2.1 EMA/ID-JAG (RFC 8414/7523); RFC 9207 callbacks; opt-in builtin-oauth-as (PKCE S256)",
+        "CoW routing with canary, fallback, breakers; bounded PgWirePool and LISTEN/NOTIFY task dispatch",
+        "Gap-safe EventBus cache invalidation + registry.reloaded sync; omni-process-guard containment"
       ]
     },
     {
       "dot": "violet",
-      "title": "Code Mode, transfers & cloud",
+      "title": "VFS, Code Mode & transfers",
       "items": [
-        "AST VM (~100 µs) with wasmi sandbox; Wasm ABI v2 adds fuel-metered file_write_chunk / file_commit",
-        "256 KiB chunked downloads via read_range(): sanitized headers, nosniff, expiring HMAC tokens",
-        "Token ROI telemetry on /metrics + Studio; cloud-agnostic Helm and any-IdP overlays, CI drift guards"
+        "omni-vfs (#![forbid(unsafe_code)]): dual Gateway/Remote backends, 16 MiB LRU/TTL cache, FUSE3 & virtio-fs",
+        "AST VM (~100 µs) + wasmi ABI v2 (file_write_chunk / file_commit), 256 KiB chunked read_range()",
+        "Token ROI + omni_vfs_* on /metrics, VFS Tree in Studio, cloud-agnostic Helm & CI drift guards"
       ]
     }
   ]

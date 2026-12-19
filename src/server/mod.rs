@@ -23,6 +23,8 @@ pub use auth::{
 pub use http_codec::percent_decode;
 #[cfg(feature = "tls-rustls")]
 pub use http_codec::{build_inbound_tls_config, build_inbound_tls_config_from_pem};
+#[cfg(all(feature = "async-runtime", feature = "tls-rustls"))]
+pub use listener::AsyncClientTlsStream;
 #[cfg(feature = "async-runtime")]
 pub use listener::{handle_async_stream, serve_async_listener};
 pub use listener::{handle_connection, handle_stream, run_server};
@@ -43,7 +45,7 @@ use crate::models::{
     MutationCompensationSpec, ProtocolType, ServerRecord, ToolRecord, ToolStatus, TraceSpan,
 };
 use crate::storage::{MerkleAuditStore, WalRegistryStore};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -81,31 +83,54 @@ pub struct GatewayEvent {
 
 pub struct EventBus {
     next_seq: AtomicU64,
+    committed_seq: AtomicU64,
     events: RwLock<VecDeque<GatewayEvent>>,
+    #[cfg(feature = "async-runtime")]
+    tx: tokio::sync::broadcast::Sender<GatewayEvent>,
 }
 
 impl EventBus {
     pub fn new() -> Self {
+        #[cfg(feature = "async-runtime")]
+        let (tx, _) = tokio::sync::broadcast::channel(256);
         Self {
             next_seq: AtomicU64::new(1),
+            committed_seq: AtomicU64::new(0),
             events: RwLock::new(VecDeque::with_capacity(256)),
+            #[cfg(feature = "async-runtime")]
+            tx,
         }
     }
 
     pub fn publish(&self, event_type: impl Into<String>, payload: JsonValue) -> u64 {
-        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
-        let ev = GatewayEvent {
-            seq,
-            event_type: event_type.into(),
-            payload,
-        };
+        let event_type = event_type.into();
         if let Ok(mut guard) = self.events.write() {
+            let seq = self.next_seq.fetch_add(1, Ordering::AcqRel);
+            let ev = GatewayEvent {
+                seq,
+                event_type,
+                payload,
+            };
             if guard.len() >= 256 {
                 guard.pop_front();
             }
-            guard.push_back(ev);
+            guard.push_back(ev.clone());
+            self.committed_seq.store(seq, Ordering::Release);
+            #[cfg(feature = "async-runtime")]
+            {
+                let _ = self.tx.send(ev);
+            }
+            seq
+        } else {
+            let seq = self.next_seq.fetch_add(1, Ordering::AcqRel);
+            self.committed_seq.store(seq, Ordering::Release);
+            seq
         }
-        seq
+    }
+
+    #[cfg(feature = "async-runtime")]
+    pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<GatewayEvent> {
+        self.tx.subscribe()
     }
 
     pub fn since(&self, last_seq: u64) -> Vec<GatewayEvent> {
@@ -115,14 +140,125 @@ impl EventBus {
             .unwrap_or_default()
     }
 
+    /// Atomically returns `(events_after_last_seq, current_latest_seq)` under a single read lock.
+    pub fn since_with_latest(&self, last_seq: u64) -> (Vec<GatewayEvent>, u64) {
+        self.events
+            .read()
+            .map(|guard| {
+                let latest = self.committed_seq.load(Ordering::Acquire);
+                let items = guard.iter().filter(|e| e.seq > last_seq).cloned().collect();
+                (items, latest)
+            })
+            .unwrap_or_else(|_| (Vec::new(), self.committed_seq.load(Ordering::Acquire)))
+    }
+
     pub fn latest_seq(&self) -> u64 {
-        self.next_seq.load(Ordering::Relaxed).saturating_sub(1)
+        self.committed_seq.load(Ordering::Acquire)
     }
 }
 
 impl Default for EventBus {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Default maximum number of resource URIs tracked per subscription scope.
+pub const MAX_SUBSCRIPTIONS_PER_SCOPE: usize = 1024;
+
+/// Scoped MCP resource subscription registry (`scope_key` -> set of subscribed resource URIs)
+/// shared across `/omni/mcp`, `/<service>/mcp`, and `/groups/<slug>/mcp`.
+pub struct SubscriptionRegistry {
+    inner: RwLock<HashMap<String, HashSet<String>>>,
+    max_per_scope: usize,
+}
+
+impl Default for SubscriptionRegistry {
+    fn default() -> Self {
+        Self::with_max_per_scope(MAX_SUBSCRIPTIONS_PER_SCOPE)
+    }
+}
+
+impl SubscriptionRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_max_per_scope(max_per_scope: usize) -> Self {
+        Self {
+            inner: RwLock::new(HashMap::new()),
+            max_per_scope: max_per_scope.max(1),
+        }
+    }
+
+    pub fn max_per_scope(&self) -> usize {
+        self.max_per_scope
+    }
+
+    /// Subscribes `uri` under `scope`, bounded by `max_per_scope`.
+    /// Returns:
+    /// - `Ok(true)` if `uri` was newly registered,
+    /// - `Ok(false)` if `uri` was already registered in `scope`,
+    /// - `Err(_)` if `scope` has reached `max_per_scope` and cannot accept new URIs.
+    pub fn try_subscribe(&self, scope: &str, uri: &str) -> Result<bool, String> {
+        let mut guard = self
+            .inner
+            .write()
+            .map_err(|_| "Subscription registry lock poisoned".to_string())?;
+        let set = guard.entry(scope.to_string()).or_default();
+        if set.contains(uri) {
+            return Ok(false);
+        }
+        if set.len() >= self.max_per_scope {
+            return Err(format!(
+                "Subscription limit ({}) reached for scope '{}'",
+                self.max_per_scope, scope
+            ));
+        }
+        Ok(set.insert(uri.to_string()))
+    }
+
+    /// Subscribes `uri` under `scope`, bounded by `max_per_scope`.
+    /// Returns `true` if `uri` was newly registered, or `false` if already present or at cap.
+    pub fn subscribe(&self, scope: &str, uri: &str) -> bool {
+        matches!(self.try_subscribe(scope, uri), Ok(true))
+    }
+
+    pub fn unsubscribe(&self, scope: &str, uri: &str) -> bool {
+        if let Ok(mut guard) = self.inner.write() {
+            if let Some(set) = guard.get_mut(scope) {
+                let removed = set.remove(uri);
+                if set.is_empty() {
+                    guard.remove(scope);
+                }
+                return removed;
+            }
+        }
+        false
+    }
+
+    pub fn is_subscribed(&self, scope: &str, uri: &str) -> bool {
+        self.inner
+            .read()
+            .ok()
+            .and_then(|g| g.get(scope).map(|s| s.contains(uri)))
+            .unwrap_or(false)
+    }
+
+    pub fn has_subscriptions(&self, scope: &str) -> bool {
+        self.inner
+            .read()
+            .ok()
+            .and_then(|g| g.get(scope).map(|s| !s.is_empty()))
+            .unwrap_or(false)
+    }
+
+    pub fn list(&self, scope: &str) -> Vec<String> {
+        self.inner
+            .read()
+            .ok()
+            .and_then(|g| g.get(scope).map(|s| s.iter().cloned().collect()))
+            .unwrap_or_default()
     }
 }
 
@@ -158,10 +294,12 @@ pub struct ProductionGatewayContext {
     pub traces: Arc<RwLock<VecDeque<TraceSpan>>>,
     pub upstream_manager: Arc<crate::upstream::UpstreamManager>,
     pub event_bus: Arc<EventBus>,
+    pub subscriptions: Arc<SubscriptionRegistry>,
     pub otlp_worker: Option<Arc<crate::telemetry::OtlpBatchWorker>>,
     pub oauth_pending_flows: Arc<RwLock<HashMap<String, OAuthPendingFlow>>>,
     // v6.8.0 Extensions Runtime
     pub skills: crate::control_plane::SkillEngine,
+    pub skill_sync_sources: crate::control_plane::SkillSyncRegistry,
     pub task_manager: crate::data_plane::TaskManager,
     pub file_store: crate::storage::FileBlobStore,
 }
@@ -265,9 +403,11 @@ impl ProductionGatewayContext {
         let crawler = AutoCrawler::new(registry.clone(), Some(native_monitor.clone()), None);
         let cache = InMemoryConfigCache::new(registry.clone(), config.cache_refresh_interval_sec);
         let event_bus = Arc::new(EventBus::new());
+        let subscriptions = Arc::new(SubscriptionRegistry::new());
 
         // v6.8.0: Initialize Fleet-aware Skills Engine, HA TaskManager, and Multi-Cloud FileBlobStore
         let skills = crate::control_plane::SkillEngine::new(registry.clone());
+        let skill_sync_sources = crate::control_plane::SkillSyncRegistry::from_env();
         let task_manager = crate::data_plane::TaskManager::new(
             registry.clone(),
             config.pod_id.clone(),
@@ -396,7 +536,8 @@ impl ProductionGatewayContext {
                 .with_observability(audit_store.clone(), traces.clone())
                 .with_upstream(upstream_manager.clone())
                 .with_file_store(file_store.clone())
-                .with_task_manager(task_manager.clone());
+                .with_task_manager(task_manager.clone())
+                .with_subscriptions(subscriptions.clone());
         if let Some(ref worker) = otlp_worker {
             gateway = gateway.with_otlp_worker(worker.clone());
         }
@@ -406,7 +547,8 @@ impl ProductionGatewayContext {
             skills.clone(),
             task_manager.clone(),
             file_store.clone(),
-        );
+        )
+        .with_subscriptions(subscriptions.clone());
 
         let ctx = Self {
             config,
@@ -427,9 +569,11 @@ impl ProductionGatewayContext {
             traces,
             upstream_manager,
             event_bus,
+            subscriptions,
             otlp_worker,
             oauth_pending_flows: Arc::new(RwLock::new(HashMap::new())),
             skills,
+            skill_sync_sources,
             task_manager,
             file_store,
         };
@@ -694,8 +838,16 @@ impl AutoSyncScheduler {
                         ctx.event_bus.publish(
                             "server.health",
                             json!({
-                                "server": srv.name,
+                                "server": srv.name.clone(),
                                 "health": "connected",
+                                "timestamp": now
+                            }),
+                        );
+                        ctx.event_bus.publish(
+                            "server.updated",
+                            json!({
+                                "server_name": srv.name,
+                                "action": "auto_synced",
                                 "timestamp": now
                             }),
                         );
@@ -725,12 +877,45 @@ impl AutoSyncScheduler {
                         ctx.event_bus.publish(
                             "server.health",
                             json!({
-                                "server": srv.name,
+                                "server": srv.name.clone(),
                                 "health": health.as_str(),
                                 "error": err,
                                 "timestamp": now
                             }),
                         );
+                        if new_failures >= 3 {
+                            ctx.event_bus.publish(
+                                "server.updated",
+                                json!({
+                                    "server_name": srv.name,
+                                    "action": "auto_disabled",
+                                    "timestamp": now
+                                }),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // v7.5.0 (P2-10): Automated Git & OCI Skill / Playbook Sync Daemon
+        for src in ctx.skill_sync_sources.list() {
+            if !src.enabled || src.interval_sec == 0 {
+                continue;
+            }
+            let key = format!("skill-src:{}", src.id);
+            let failures = self.backoff_failures.get(&key).copied().unwrap_or(0);
+            let effective_interval = src.interval_sec.saturating_mul(1u64 << failures.min(4));
+            let prev = self.last_synced.get(&key).copied().unwrap_or(0.0);
+            if now - prev >= effective_interval as f64 {
+                self.last_synced.insert(key.clone(), now);
+                match crate::control_plane::sync_skill_source(ctx, &src, now) {
+                    Ok(_) => {
+                        self.backoff_failures.remove(&key);
+                    }
+                    Err(_) => {
+                        self.backoff_failures
+                            .insert(key, failures.saturating_add(1));
                     }
                 }
             }

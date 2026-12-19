@@ -16,8 +16,45 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(feature = "tls-rustls")]
+use std::sync::OnceLock;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+#[cfg(feature = "tls-rustls")]
+static DEFAULT_TLS_CLIENT_CONFIG: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+
+#[cfg(feature = "tls-rustls")]
+fn build_root_cert_store() -> rustls::RootCertStore {
+    let mut root_store = rustls::RootCertStore::empty();
+    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    if let Ok(ca_bundle_path) = std::env::var("OMNI_MCP_UPSTREAM_CA_BUNDLE") {
+        if !ca_bundle_path.trim().is_empty() {
+            if let Ok(ca_pem) = std::fs::read_to_string(&ca_bundle_path) {
+                for der in decode_pem_blocks(&ca_pem, "BEGIN CERTIFICATE", "END CERTIFICATE") {
+                    let _ = root_store.add(rustls::pki_types::CertificateDer::from(der));
+                }
+            }
+        }
+    }
+    root_store
+}
+
+/// Returns the process-wide shared `rustls::ClientConfig` built once with `webpki-roots`
+/// plus any custom PEM certificates configured via `OMNI_MCP_UPSTREAM_CA_BUNDLE`.
+#[cfg(feature = "tls-rustls")]
+pub fn default_tls_client_config() -> Arc<rustls::ClientConfig> {
+    DEFAULT_TLS_CLIENT_CONFIG
+        .get_or_init(|| {
+            let root_store = build_root_cert_store();
+            Arc::new(
+                rustls::ClientConfig::builder()
+                    .with_root_certificates(root_store)
+                    .with_no_client_auth(),
+            )
+        })
+        .clone()
+}
 
 pub const MAX_PAGINATION_PAGES: usize = 50;
 pub const DEFAULT_MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
@@ -70,11 +107,103 @@ fn invoke_mock_http(
     None
 }
 
-/// Validates upstream URL, checks SSRF IP deny-lists, and resolves to a pinned `SocketAddr`.
-pub fn validate_upstream_url_and_resolve(
-    url: &str,
+/// Extracts the bare hostname or IP literal suitable for TLS SNI from an HTTP `authority`
+/// (`host`, `host:port`, `[::1]`, or `[::1]:8443`), stripping IPv6 brackets when present.
+pub fn extract_sni_host(authority: &str) -> String {
+    if let Some(after_open) = authority.strip_prefix('[') {
+        if let Some(close_idx) = after_open.find(']') {
+            return after_open[..close_idx].to_string();
+        }
+    }
+    authority.split(':').next().unwrap_or(authority).to_string()
+}
+
+fn validate_ipv4_ssrf(v4: std::net::Ipv4Addr, allow_loopback: bool) -> Result<(), String> {
+    if v4 == std::net::Ipv4Addr::new(169, 254, 169, 254) {
+        return Err(
+            "SSRF Guard: connection to cloud metadata IP 169.254.169.254 is forbidden".to_string(),
+        );
+    }
+    if v4.is_link_local() {
+        return Err(
+            "SSRF Guard: connection to link-local IP 169.254.0.0/16 is forbidden".to_string(),
+        );
+    }
+    if v4.is_unspecified() && !allow_loopback {
+        return Err(
+            "SSRF Guard: unspecified address 0.0.0.0 is disabled in this environment".to_string(),
+        );
+    }
+    if v4.is_loopback() && !allow_loopback {
+        return Err(
+            "SSRF Guard: loopback connections are disabled in this environment".to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Validates a slice of resolved `SocketAddr`s against SSRF deny-lists, including cloud metadata,
+/// IPv4/IPv6 link-local ranges, loopback gating, and IPv4-mapped IPv6 (`::ffff:a.b.c.d`) addresses.
+pub fn validate_resolved_addrs(
+    socket_addrs: &[SocketAddr],
     allow_loopback: bool,
-) -> Result<(SocketAddr, String, String), String> {
+) -> Result<(), String> {
+    if socket_addrs.is_empty() {
+        return Err("No IP addresses resolved for upstream host".to_string());
+    }
+    for addr in socket_addrs {
+        match addr.ip() {
+            IpAddr::V4(v4) => validate_ipv4_ssrf(v4, allow_loopback)?,
+            IpAddr::V6(v6) => {
+                if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+                    validate_ipv4_ssrf(mapped_v4, allow_loopback)?;
+                }
+                let segments = v6.segments();
+                // Also inspect deprecated IPv4-compatible IPv6 (`::a.b.c.d`, RFC 4291)
+                // while preserving `::` (unspecified) and `::1` (loopback) checks below.
+                if segments[0..6] == [0; 6] && !v6.is_unspecified() && !v6.is_loopback() {
+                    let compat_v4 = std::net::Ipv4Addr::new(
+                        (segments[6] >> 8) as u8,
+                        (segments[6] & 0xff) as u8,
+                        (segments[7] >> 8) as u8,
+                        (segments[7] & 0xff) as u8,
+                    );
+                    validate_ipv4_ssrf(compat_v4, allow_loopback)?;
+                }
+                if (segments[0] & 0xffc0) == 0xfe80 {
+                    return Err(
+                        "SSRF Guard: connection to link-local IPv6 fe80::/10 is forbidden"
+                            .to_string(),
+                    );
+                }
+                if v6.is_unspecified() && !allow_loopback {
+                    return Err(
+                        "SSRF Guard: unspecified IPv6 address :: is disabled in this environment"
+                            .to_string(),
+                    );
+                }
+                if v6.is_loopback() && !allow_loopback {
+                    return Err(
+                        "SSRF Guard: loopback connections are disabled in this environment"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Parses and statically validates an upstream HTTP(S) URL, returning
+/// `(is_https, host, port, authority, path)` without performing DNS resolution.
+fn parse_upstream_url(url: &str) -> Result<(bool, String, u16, String, String), String> {
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!(
+            "Invalid URL '{}': control characters and whitespace are forbidden",
+            url.escape_debug()
+        ));
+    }
+
     let (is_https, default_port, without_scheme) = if let Some(rest) = url.strip_prefix("https://")
     {
         #[cfg(not(feature = "tls-rustls"))]
@@ -97,29 +226,109 @@ pub fn validate_upstream_url_and_resolve(
             url
         ));
     };
-    let _ = is_https;
 
-    let (authority, path) = match without_scheme.find('/') {
-        Some(idx) => (&without_scheme[..idx], &without_scheme[idx..]),
-        None => (without_scheme, "/"),
+    let auth_end = without_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(without_scheme.len());
+    let authority = &without_scheme[..auth_end];
+    let rest_after_auth = &without_scheme[auth_end..];
+    let path_without_fragment = match rest_after_auth.find('#') {
+        Some(frag_idx) => &rest_after_auth[..frag_idx],
+        None => rest_after_auth,
+    };
+    let path = if path_without_fragment.is_empty() {
+        "/".to_string()
+    } else if path_without_fragment.starts_with('?') {
+        format!("/{}", path_without_fragment)
+    } else {
+        path_without_fragment.to_string()
     };
 
-    let (host, port) = match authority.find(':') {
-        Some(idx) => {
-            let h = &authority[..idx];
-            let p: u16 = authority[idx + 1..]
+    if authority.contains('@') {
+        return Err(format!(
+            "SSRF Guard: userinfo ('@') is forbidden in upstream URL '{}'",
+            url
+        ));
+    }
+    if authority.contains('\\') {
+        return Err(format!(
+            "Invalid authority in upstream URL '{}': backslash is forbidden",
+            url
+        ));
+    }
+
+    let (host, port) = if let Some(after_open) = authority.strip_prefix('[') {
+        let close_idx = after_open
+            .find(']')
+            .ok_or_else(|| format!("Invalid IPv6 host in URL '{}': missing closing ']'", url))?;
+        let h = &after_open[..close_idx];
+        if h.is_empty() {
+            return Err(format!("Empty IPv6 host in URL '{}'", url));
+        }
+        let _: std::net::Ipv6Addr = h
+            .parse()
+            .map_err(|e| format!("Invalid IPv6 address '[{}]' in URL '{}': {}", h, url, e))?;
+        let trailing = &after_open[close_idx + 1..];
+        if trailing.is_empty() {
+            (h, default_port)
+        } else if let Some(port_str) = trailing.strip_prefix(':') {
+            let p: u16 = port_str
                 .parse()
                 .map_err(|e| format!("Invalid port in URL '{}': {}", url, e))?;
+            if p == 0 {
+                return Err(format!("Invalid port 0 in URL '{}'", url));
+            }
             (h, p)
+        } else {
+            return Err(format!(
+                "Invalid trailing characters after IPv6 literal in URL '{}'",
+                url
+            ));
         }
-        None => (authority, default_port),
+    } else if authority.contains('[') || authority.contains(']') {
+        return Err(format!("Malformed brackets in URL '{}'", url));
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, port_str)) => {
+                if h.contains(':') {
+                    return Err(format!(
+                        "IPv6 address in URL '{}' must be enclosed in brackets (e.g. http://[::1]:8080)",
+                        url
+                    ));
+                }
+                let p: u16 = port_str
+                    .parse()
+                    .map_err(|e| format!("Invalid port in URL '{}': {}", url, e))?;
+                if p == 0 {
+                    return Err(format!("Invalid port 0 in URL '{}'", url));
+                }
+                (h, p)
+            }
+            None => (authority, default_port),
+        }
     };
 
     if host.is_empty() {
         return Err(format!("Empty host in URL '{}'", url));
     }
 
-    let socket_addrs: Vec<SocketAddr> = (host, port)
+    Ok((
+        is_https,
+        host.to_string(),
+        port,
+        authority.to_string(),
+        path,
+    ))
+}
+
+/// Validates upstream URL, checks SSRF IP deny-lists, and resolves to a pinned `SocketAddr`.
+pub fn validate_upstream_url_and_resolve(
+    url: &str,
+    allow_loopback: bool,
+) -> Result<(SocketAddr, String, String), String> {
+    let (_is_https, host, port, authority, path) = parse_upstream_url(url)?;
+
+    let socket_addrs: Vec<SocketAddr> = (host.as_str(), port)
         .to_socket_addrs()
         .map_err(|e| format!("DNS resolution failed for '{}:{}': {}", host, port, e))?
         .collect();
@@ -128,55 +337,32 @@ pub fn validate_upstream_url_and_resolve(
         return Err(format!("No IP addresses found for host '{}'", host));
     }
 
-    // SSRF Deny-list Verification
-    for addr in &socket_addrs {
-        let ip = addr.ip();
-
-        // 1. Cloud metadata IP: 169.254.169.254
-        if ip == IpAddr::V4(std::net::Ipv4Addr::new(169, 254, 169, 254)) {
-            return Err(
-                "SSRF Guard: connection to cloud metadata IP 169.254.169.254 is forbidden"
-                    .to_string(),
-            );
-        }
-
-        // 2. Link-local (169.254.0.0/16 and fe80::/10)
-        match ip {
-            IpAddr::V4(v4) => {
-                if v4.is_link_local() {
-                    return Err(
-                        "SSRF Guard: connection to link-local IP 169.254.0.0/16 is forbidden"
-                            .to_string(),
-                    );
-                }
-                if v4.is_loopback() && !allow_loopback {
-                    return Err(
-                        "SSRF Guard: loopback connections are disabled in this environment"
-                            .to_string(),
-                    );
-                }
-            }
-            IpAddr::V6(v6) => {
-                let segments = v6.segments();
-                if (segments[0] & 0xffc0) == 0xfe80 {
-                    return Err(
-                        "SSRF Guard: connection to link-local IPv6 fe80::/10 is forbidden"
-                            .to_string(),
-                    );
-                }
-                if v6.is_loopback() && !allow_loopback {
-                    return Err(
-                        "SSRF Guard: loopback connections are disabled in this environment"
-                            .to_string(),
-                    );
-                }
-            }
-        }
-    }
+    validate_resolved_addrs(&socket_addrs, allow_loopback)?;
 
     // Pin the first resolved SocketAddr to guard against DNS rebinding
     let pinned_addr = socket_addrs[0];
-    Ok((pinned_addr, authority.to_string(), path.to_string()))
+    Ok((pinned_addr, authority, path))
+}
+
+/// Async counterpart to [`validate_upstream_url_and_resolve`] using `tokio::net::lookup_host`.
+#[cfg(feature = "async-runtime")]
+pub async fn validate_upstream_url_and_resolve_async(
+    url: &str,
+    allow_loopback: bool,
+) -> Result<(SocketAddr, String, String), String> {
+    let (_is_https, host, port, authority, path) = parse_upstream_url(url)?;
+
+    let socket_addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+        .await
+        .map_err(|e| format!("DNS resolution failed for '{}:{}': {}", host, port, e))?
+        .collect();
+
+    if socket_addrs.is_empty() {
+        return Err(format!("No IP addresses found for host '{}'", host));
+    }
+
+    validate_resolved_addrs(&socket_addrs, allow_loopback)?;
+    Ok((socket_addrs[0], authority, path))
 }
 
 pub struct HttpUpstreamSession {
@@ -190,6 +376,7 @@ pub struct HttpUpstreamSession {
     pub allow_loopback: bool,
     pub max_response_bytes: usize,
     pub reinit_on_404: bool,
+    pub stateless_auth: bool,
     session_id: Mutex<Option<String>>,
     negotiated_protocol_version: Mutex<Option<String>>,
     last_event_id: Mutex<Option<String>>,
@@ -225,6 +412,7 @@ impl HttpUpstreamSession {
             allow_loopback,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             reinit_on_404: true,
+            stateless_auth: false,
             session_id: Mutex::new(None),
             negotiated_protocol_version: Mutex::new(None),
             last_event_id: Mutex::new(None),
@@ -298,6 +486,20 @@ impl HttpUpstreamSession {
         self
     }
 
+    /// When enabled, skips local `UpstreamOAuthTokenStore` disk lookups and 401 token-refresh
+    /// persistence so remote CLI callers incur zero local filesystem side effects.
+    pub fn with_stateless_auth(mut self, stateless: bool) -> Self {
+        self.stateless_auth = stateless;
+        self
+    }
+
+    /// Sends a raw HTTP POST JSON request with full SSRF/TLS/Bearer enforcement and no MCP
+    /// session handshake (used by `omni fs approve --url`).
+    pub fn post_raw_json(&self, body: &[u8]) -> Result<(u16, Vec<u8>), String> {
+        let (status, _headers, resp_body) = self.send_raw_http_method("POST", body)?;
+        Ok((status, resp_body))
+    }
+
     /// Terminates the upstream Streamable HTTP MCP session via `HTTP DELETE`.
     pub fn close_session(&self) -> Result<(), String> {
         let has_sid = self.session_id.lock().unwrap().is_some();
@@ -334,6 +536,8 @@ impl HttpUpstreamSession {
         // (auto-refreshing if the stored token record has expired and carries a refresh_token).
         let bearer_val = if let Some(ref b_ref) = self.bearer_ref {
             Some(resolve_secret_ref(b_ref, &self.secrets_dir)?)
+        } else if self.stateless_auth {
+            None
         } else {
             let mut store = UpstreamOAuthTokenStore::new(&self.secrets_dir, None);
             if let Some(ref reg) = self.registry {
@@ -346,10 +550,13 @@ impl HttpUpstreamSession {
 
         // HTTPS Bearer-Token Guard: never transmit Bearer credentials over plaintext HTTP
         // to non-loopback hosts.
-        if bearer_val.is_some()
-            && !self.url.starts_with("https://")
-            && !pinned_addr.ip().is_loopback()
-        {
+        let is_loopback_ip = match pinned_addr.ip() {
+            IpAddr::V4(v4) => v4.is_loopback(),
+            IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+            }
+        };
+        if bearer_val.is_some() && !self.url.starts_with("https://") && !is_loopback_ip {
             return Err(
                 "Security Guard: refusing to send Bearer token over unencrypted http:// to non-loopback host"
                     .to_string(),
@@ -464,53 +671,11 @@ impl HttpUpstreamSession {
 
         #[cfg(feature = "tls-rustls")]
         if self.url.starts_with("https://") {
-            let sni_host = host_header
-                .split(':')
-                .next()
-                .unwrap_or(&host_header)
-                .to_string();
-            let mut root_store = rustls::RootCertStore::empty();
-            root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            if let Ok(ca_bundle_path) = std::env::var("OMNI_MCP_UPSTREAM_CA_BUNDLE") {
-                if !ca_bundle_path.trim().is_empty() {
-                    if let Ok(ca_pem) = std::fs::read_to_string(&ca_bundle_path) {
-                        for der in
-                            decode_pem_blocks(&ca_pem, "BEGIN CERTIFICATE", "END CERTIFICATE")
-                        {
-                            let _ = root_store.add(rustls::pki_types::CertificateDer::from(der));
-                        }
-                    }
-                }
-            }
-
-            let builder = rustls::ClientConfig::builder().with_root_certificates(root_store);
-            let config = if let (Some(cert_ref), Some(key_ref)) = (
-                self.header_refs.get("x-omni-mtls-cert"),
-                self.header_refs.get("x-omni-mtls-key"),
-            ) {
-                let cert_pem = resolve_secret_ref(cert_ref, &self.secrets_dir)?;
-                let key_pem = resolve_secret_ref(key_ref, &self.secrets_dir)?;
-                let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
-                    decode_pem_blocks(&cert_pem, "BEGIN CERTIFICATE", "END CERTIFICATE")
-                        .into_iter()
-                        .map(rustls::pki_types::CertificateDer::from)
-                        .collect();
-                let key_der = decode_pem_blocks(&key_pem, "BEGIN PRIVATE KEY", "END PRIVATE KEY")
-                    .into_iter()
-                    .next()
-                    .map(rustls::pki_types::PrivatePkcs8KeyDer::from)
-                    .map(rustls::pki_types::PrivateKeyDer::Pkcs8)
-                    .ok_or_else(|| "Invalid mTLS client private key PEM".to_string())?;
-                builder
-                    .with_client_auth_cert(certs, key_der)
-                    .map_err(|e| format!("Invalid upstream mTLS client cert/key: {}", e))?
-            } else {
-                builder.with_no_client_auth()
-            };
-
+            let sni_host = extract_sni_host(&host_header);
+            let config = self.build_tls_client_config()?;
             let server_name = rustls::pki_types::ServerName::try_from(sni_host.clone())
                 .map_err(|e| format!("Invalid TLS SNI hostname '{}': {}", sni_host, e))?;
-            let conn = rustls::ClientConnection::new(std::sync::Arc::new(config), server_name)
+            let conn = rustls::ClientConnection::new(config, server_name)
                 .map_err(|e| format!("Failed to initialize TLS session: {}", e))?;
             let mut tls_stream = rustls::StreamOwned::new(conn, stream);
             return self.exchange_http_on_stream(&mut tls_stream, &req_header, body);
@@ -518,6 +683,36 @@ impl HttpUpstreamSession {
 
         let mut plain_stream = stream;
         self.exchange_http_on_stream(&mut plain_stream, &req_header, body)
+    }
+
+    #[cfg(feature = "tls-rustls")]
+    fn build_tls_client_config(&self) -> Result<Arc<rustls::ClientConfig>, String> {
+        if let (Some(cert_ref), Some(key_ref)) = (
+            self.header_refs.get("x-omni-mtls-cert"),
+            self.header_refs.get("x-omni-mtls-key"),
+        ) {
+            let root_store = build_root_cert_store();
+            let cert_pem = resolve_secret_ref(cert_ref, &self.secrets_dir)?;
+            let key_pem = resolve_secret_ref(key_ref, &self.secrets_dir)?;
+            let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
+                decode_pem_blocks(&cert_pem, "BEGIN CERTIFICATE", "END CERTIFICATE")
+                    .into_iter()
+                    .map(rustls::pki_types::CertificateDer::from)
+                    .collect();
+            let key_der = decode_pem_blocks(&key_pem, "BEGIN PRIVATE KEY", "END PRIVATE KEY")
+                .into_iter()
+                .next()
+                .map(rustls::pki_types::PrivatePkcs8KeyDer::from)
+                .map(rustls::pki_types::PrivateKeyDer::Pkcs8)
+                .ok_or_else(|| "Invalid mTLS client private key PEM".to_string())?;
+            let cfg = rustls::ClientConfig::builder()
+                .with_root_certificates(root_store)
+                .with_client_auth_cert(certs, key_der)
+                .map_err(|e| format!("Invalid upstream mTLS client cert/key: {}", e))?;
+            Ok(Arc::new(cfg))
+        } else {
+            Ok(default_tls_client_config())
+        }
     }
 
     #[allow(clippy::type_complexity)]
@@ -622,6 +817,20 @@ impl HttpUpstreamSession {
         resp_bytes: &[u8],
         expected_id: Option<u64>,
     ) -> Result<JsonValue, String> {
+        let (parsed, reverse_replies) =
+            self.decode_response_json_inner(headers, resp_bytes, expected_id)?;
+        for reply in reverse_replies {
+            let _ = self.send_raw_http(&reply.to_string_compact().into_bytes());
+        }
+        Ok(parsed)
+    }
+
+    fn decode_response_json_inner(
+        &self,
+        headers: &BTreeMap<String, String>,
+        resp_bytes: &[u8],
+        expected_id: Option<u64>,
+    ) -> Result<(JsonValue, Vec<JsonValue>), String> {
         let is_sse = headers
             .iter()
             .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
@@ -701,6 +910,7 @@ impl HttpUpstreamSession {
             }
             drop(progress_buf);
 
+            let mut reverse_replies = Vec::new();
             for (rev_id, rev_method, rev_params) in reverse_requests {
                 let reply = if let Some(ref hub) = self.callback_hub {
                     hub.handle_reverse_request(
@@ -722,7 +932,7 @@ impl HttpUpstreamSession {
                         }
                     })
                 };
-                let _ = self.send_raw_http(&reply.to_string_compact().into_bytes());
+                reverse_replies.push(reply);
             }
 
             if let Some(eid) = expected_id {
@@ -730,21 +940,23 @@ impl HttpUpstreamSession {
                     .iter()
                     .find(|m| m.get("id").and_then(|x| x.as_u64()) == Some(eid))
                 {
-                    return Ok(matched.clone());
+                    return Ok((matched.clone(), reverse_replies));
                 }
             }
 
-            return parsed_msgs
+            let val = parsed_msgs
                 .into_iter()
                 .rev()
                 .find(|m| {
                     m.get("id").is_some() || m.get("result").is_some() || m.get("error").is_some()
                 })
-                .ok_or_else(|| "Empty SSE stream from upstream".to_string());
+                .ok_or_else(|| "Empty SSE stream from upstream".to_string())?;
+            return Ok((val, reverse_replies));
         }
 
-        JsonValue::parse(resp_str)
-            .map_err(|e| format!("Invalid JSON response from upstream: {}", e))
+        let val = JsonValue::parse(resp_str)
+            .map_err(|e| format!("Invalid JSON response from upstream: {}", e))?;
+        Ok((val, Vec::new()))
     }
 
     pub fn initialize(&self) -> Result<(), String> {
@@ -837,7 +1049,7 @@ impl HttpUpstreamSession {
         let (mut status, mut headers, mut resp_bytes) = self.send_raw_http(&body)?;
 
         // Automatic OAuth 2.1 refresh_token rotation on HTTP 401 Unauthorized (retry once) (v6.5.0)
-        if status == 401 && self.bearer_ref.is_none() {
+        if status == 401 && self.bearer_ref.is_none() && !self.stateless_auth {
             let mut store = UpstreamOAuthTokenStore::new(&self.secrets_dir, None);
             if let Some(ref reg) = self.registry {
                 store = store.with_registry(reg.clone());
@@ -1154,6 +1366,1170 @@ impl HttpUpstreamSession {
             }
         }
         Ok(out)
+    }
+}
+
+#[cfg(feature = "async-runtime")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SseEventFrame {
+    pub id: Option<String>,
+    pub event: Option<String>,
+    pub data: String,
+}
+
+#[cfg(feature = "async-runtime")]
+enum AsyncUpstreamTransport {
+    Plain(tokio::net::TcpStream),
+    #[cfg(feature = "tls-rustls")]
+    Tls(Box<crate::server::listener::AsyncClientTlsStream>),
+}
+
+#[cfg(feature = "async-runtime")]
+impl tokio::io::AsyncRead for AsyncUpstreamTransport {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match &mut *self {
+            Self::Plain(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            #[cfg(feature = "tls-rustls")]
+            Self::Tls(s) => std::pin::Pin::new(&mut **s).poll_read(cx, buf),
+        }
+    }
+}
+
+#[cfg(feature = "async-runtime")]
+impl tokio::io::AsyncWrite for AsyncUpstreamTransport {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        match &mut *self {
+            Self::Plain(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            #[cfg(feature = "tls-rustls")]
+            Self::Tls(s) => std::pin::Pin::new(&mut **s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match &mut *self {
+            Self::Plain(s) => std::pin::Pin::new(s).poll_flush(cx),
+            #[cfg(feature = "tls-rustls")]
+            Self::Tls(s) => std::pin::Pin::new(&mut **s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        match &mut *self {
+            Self::Plain(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            #[cfg(feature = "tls-rustls")]
+            Self::Tls(s) => std::pin::Pin::new(&mut **s).poll_shutdown(cx),
+        }
+    }
+}
+
+/// Non-blocking async SSE subscription stream opened via `HttpUpstreamSession::open_subscription_stream_async`.
+#[cfg(feature = "async-runtime")]
+pub struct AsyncSseStream {
+    reader: tokio::io::BufReader<AsyncUpstreamTransport>,
+    is_chunked: bool,
+    chunk_remaining: usize,
+    chunk_eof: bool,
+    pending_buf: Vec<u8>,
+    max_event_bytes: usize,
+    headers: BTreeMap<String, String>,
+}
+
+#[cfg(feature = "async-runtime")]
+impl AsyncSseStream {
+    pub fn headers(&self) -> &BTreeMap<String, String> {
+        &self.headers
+    }
+
+    async fn read_line_raw(&mut self) -> Result<Option<String>, String> {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+
+        if !self.is_chunked {
+            let mut raw = Vec::new();
+            let mut total = 0usize;
+            loop {
+                let avail = self
+                    .reader
+                    .fill_buf()
+                    .await
+                    .map_err(|e| format!("SSE stream read error: {}", e))?;
+                if avail.is_empty() {
+                    if total == 0 {
+                        return Ok(None);
+                    }
+                    return Ok(Some(String::from_utf8_lossy(&raw).into_owned()));
+                }
+                if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+                    let take = pos + 1;
+                    if total + take > self.max_event_bytes {
+                        return Err(format!(
+                            "SSE line exceeds max_response_bytes ({})",
+                            self.max_event_bytes
+                        ));
+                    }
+                    raw.extend_from_slice(&avail[..take]);
+                    self.reader.consume(take);
+                    return Ok(Some(String::from_utf8_lossy(&raw).into_owned()));
+                }
+                let avail_len = avail.len();
+                if total + avail_len > self.max_event_bytes {
+                    return Err(format!(
+                        "SSE line exceeds max_response_bytes ({})",
+                        self.max_event_bytes
+                    ));
+                }
+                raw.extend_from_slice(avail);
+                self.reader.consume(avail_len);
+                total += avail_len;
+            }
+        }
+
+        // Chunked Transfer-Encoding SSE line reader
+        loop {
+            if let Some(pos) = self.pending_buf.iter().position(|&b| b == b'\n') {
+                let line_bytes: Vec<u8> = self.pending_buf.drain(..=pos).collect();
+                return Ok(Some(String::from_utf8_lossy(&line_bytes).into_owned()));
+            }
+            if self.chunk_eof {
+                if self.pending_buf.is_empty() {
+                    return Ok(None);
+                }
+                let rem = std::mem::take(&mut self.pending_buf);
+                return Ok(Some(String::from_utf8_lossy(&rem).into_owned()));
+            }
+            if self.chunk_remaining == 0 {
+                let mut size_line = String::new();
+                let n = read_line_capped_async_upstream(&mut self.reader, &mut size_line, 4096)
+                    .await
+                    .map_err(|e| format!("SSE chunk size read error: {}", e))?;
+                if n == 0 {
+                    self.chunk_eof = true;
+                    continue;
+                }
+                let hex_part = size_line.trim().split(';').next().unwrap_or("").trim();
+                if hex_part.is_empty() {
+                    continue;
+                }
+                let chunk_size = usize::from_str_radix(hex_part, 16)
+                    .map_err(|e| format!("Invalid SSE chunk size '{}': {}", hex_part, e))?;
+                if chunk_size == 0 {
+                    self.chunk_eof = true;
+                    continue;
+                }
+                self.chunk_remaining = chunk_size;
+            }
+            let to_read = self.chunk_remaining.min(8192);
+            let mut tmp = vec![0u8; to_read];
+            let n = self
+                .reader
+                .read(&mut tmp)
+                .await
+                .map_err(|e| format!("SSE chunk payload read error: {}", e))?;
+            if n == 0 {
+                self.chunk_eof = true;
+                continue;
+            }
+            self.chunk_remaining -= n;
+            if self.pending_buf.len().saturating_add(n) > self.max_event_bytes {
+                return Err(format!(
+                    "SSE chunked event exceeds max_response_bytes ({})",
+                    self.max_event_bytes
+                ));
+            }
+            self.pending_buf.extend_from_slice(&tmp[..n]);
+            if self.chunk_remaining == 0 {
+                let mut crlf = String::new();
+                let _ = read_line_capped_async_upstream(&mut self.reader, &mut crlf, 64).await;
+            }
+        }
+    }
+
+    /// Reads the next complete SSE event frame (`Ok(None)` on clean EOF).
+    /// Transparently ignores SSE comment/keepalive lines (`: ...`).
+    pub async fn next_event(&mut self) -> Result<Option<SseEventFrame>, String> {
+        let mut cur_id: Option<String> = None;
+        let mut cur_event: Option<String> = None;
+        let mut data_lines: Vec<String> = Vec::new();
+        let mut data_bytes = 0usize;
+
+        loop {
+            match self.read_line_raw().await? {
+                None => {
+                    if !data_lines.is_empty() {
+                        return Ok(Some(SseEventFrame {
+                            id: cur_id,
+                            event: cur_event,
+                            data: data_lines.join("\n"),
+                        }));
+                    }
+                    return Ok(None);
+                }
+                Some(raw) => {
+                    let line = raw.trim_end_matches(&['\r', '\n'][..]);
+                    if line.is_empty() {
+                        if !data_lines.is_empty() {
+                            return Ok(Some(SseEventFrame {
+                                id: cur_id,
+                                event: cur_event,
+                                data: data_lines.join("\n"),
+                            }));
+                        }
+                        cur_id = None;
+                        cur_event = None;
+                        continue;
+                    }
+                    if line.starts_with(':') {
+                        continue;
+                    }
+                    if let Some(rest) = line.strip_prefix("data:") {
+                        let val = rest.strip_prefix(' ').unwrap_or(rest);
+                        data_bytes = data_bytes.saturating_add(val.len() + 1);
+                        if data_bytes > self.max_event_bytes {
+                            return Err(format!(
+                                "SSE event data exceeds max_response_bytes ({})",
+                                self.max_event_bytes
+                            ));
+                        }
+                        data_lines.push(val.to_string());
+                    } else if let Some(rest) = line.strip_prefix("id:") {
+                        let ev = rest.trim().to_string();
+                        if !ev.is_empty() {
+                            cur_id = Some(ev);
+                        }
+                    } else if let Some(rest) = line.strip_prefix("event:") {
+                        let ev = rest.trim().to_string();
+                        if !ev.is_empty() {
+                            cur_event = Some(ev);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "async-runtime")]
+async fn read_line_capped_async_upstream<R>(
+    reader: &mut tokio::io::BufReader<R>,
+    buf: &mut String,
+    max_len: usize,
+) -> Result<usize, String>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncBufReadExt;
+    let mut total = 0usize;
+    let mut raw = Vec::new();
+    loop {
+        let avail = reader
+            .fill_buf()
+            .await
+            .map_err(|e| format!("Async HTTP read failed: {}", e))?;
+        if avail.is_empty() {
+            break;
+        }
+        if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if total + take > max_len {
+                return Err(format!("HTTP header line exceeds {} byte cap", max_len));
+            }
+            raw.extend_from_slice(&avail[..take]);
+            reader.consume(take);
+            total += take;
+            break;
+        }
+        let avail_len = avail.len();
+        if total + avail_len > max_len {
+            return Err(format!("HTTP header line exceeds {} byte cap", max_len));
+        }
+        raw.extend_from_slice(avail);
+        reader.consume(avail_len);
+        total += avail_len;
+    }
+    buf.push_str(&String::from_utf8_lossy(&raw));
+    Ok(total)
+}
+
+#[cfg(feature = "async-runtime")]
+async fn read_chunked_body_async_upstream<R>(
+    reader: &mut tokio::io::BufReader<R>,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+    let mut out = Vec::new();
+    loop {
+        let mut size_line = String::new();
+        let n = read_line_capped_async_upstream(reader, &mut size_line, 4096).await?;
+        if n == 0 {
+            break;
+        }
+        let hex_part = size_line.trim().split(';').next().unwrap_or("").trim();
+        if hex_part.is_empty() {
+            continue;
+        }
+        let chunk_size = usize::from_str_radix(hex_part, 16)
+            .map_err(|e| format!("Invalid chunk size '{}': {}", hex_part, e))?;
+        if chunk_size == 0 {
+            break;
+        }
+        if out.len().saturating_add(chunk_size) > max_bytes {
+            return Err(format!(
+                "Upstream chunked response exceeds max_response_bytes ({})",
+                max_bytes
+            ));
+        }
+        let start = out.len();
+        out.resize(start + chunk_size, 0);
+        reader
+            .read_exact(&mut out[start..start + chunk_size])
+            .await
+            .map_err(|e| format!("Failed reading async chunk payload: {}", e))?;
+        let mut crlf = String::new();
+        let _ = read_line_capped_async_upstream(reader, &mut crlf, 64).await;
+    }
+    Ok(out)
+}
+
+#[cfg(feature = "async-runtime")]
+impl HttpUpstreamSession {
+    async fn connect_async_transport(
+        &self,
+        pinned_addr: SocketAddr,
+        host_header: &str,
+    ) -> Result<AsyncUpstreamTransport, String> {
+        let tcp = tokio::net::TcpStream::connect(pinned_addr)
+            .await
+            .map_err(|e| {
+                format!(
+                    "Failed to connect to upstream {} ({}): {}",
+                    self.url, pinned_addr, e
+                )
+            })?;
+        let _ = tcp.set_nodelay(true);
+
+        #[cfg(feature = "tls-rustls")]
+        if self.url.starts_with("https://") {
+            let sni_host = extract_sni_host(host_header);
+            let config = self.build_tls_client_config()?;
+            let server_name = rustls::pki_types::ServerName::try_from(sni_host.clone())
+                .map_err(|e| format!("Invalid TLS SNI hostname '{}': {}", sni_host, e))?;
+            let tls_stream =
+                crate::server::listener::AsyncClientTlsStream::connect(tcp, config, server_name)
+                    .await
+                    .map_err(|e| format!("Async TLS handshake failed: {}", e))?;
+            return Ok(AsyncUpstreamTransport::Tls(Box::new(tls_stream)));
+        }
+
+        let _ = host_header;
+        Ok(AsyncUpstreamTransport::Plain(tcp))
+    }
+
+    async fn prepare_request_async(
+        &self,
+        http_method: &str,
+        body: &[u8],
+        accept_header: &str,
+        last_event_override: Option<&str>,
+    ) -> Result<(SocketAddr, String, String, BTreeMap<String, String>, String), String> {
+        let (pinned_addr, host_header, path) =
+            validate_upstream_url_and_resolve_async(&self.url, self.allow_loopback).await?;
+
+        let bearer_val = if let Some(ref b_ref) = self.bearer_ref {
+            Some(resolve_secret_ref(b_ref, &self.secrets_dir)?)
+        } else if self.stateless_auth {
+            None
+        } else {
+            let secrets_dir = self.secrets_dir.clone();
+            let server_name = self.server_name.clone();
+            let registry = self.registry.clone();
+            let allow_loopback = self.allow_loopback;
+            tokio::task::spawn_blocking(move || {
+                let mut store = UpstreamOAuthTokenStore::new(&secrets_dir, None);
+                if let Some(reg) = registry {
+                    store = store.with_registry(reg);
+                }
+                store
+                    .load_fresh_access_token(&server_name, allow_loopback)
+                    .ok()
+            })
+            .await
+            .ok()
+            .flatten()
+        };
+
+        let is_loopback_ip = match pinned_addr.ip() {
+            IpAddr::V4(v4) => v4.is_loopback(),
+            IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+            }
+        };
+        if bearer_val.is_some() && !self.url.starts_with("https://") && !is_loopback_ip {
+            return Err(
+                "Security Guard: refusing to send Bearer token over unencrypted http:// to non-loopback host"
+                    .to_string(),
+            );
+        }
+
+        let mut resolved_headers = Vec::new();
+        for (k, v_ref) in &self.header_refs {
+            let v = resolve_secret_ref(v_ref, &self.secrets_dir)?;
+            resolved_headers.push((k.clone(), v));
+        }
+
+        let sid_opt = if self.session_mode == SessionMode::Stateful {
+            self.session_id.lock().unwrap().clone()
+        } else {
+            None
+        };
+
+        let last_ev_opt = last_event_override
+            .map(String::from)
+            .or_else(|| self.last_event_id.lock().unwrap().clone());
+
+        let mut req_headers_map = BTreeMap::new();
+        req_headers_map.insert("content-type".to_string(), "application/json".to_string());
+        req_headers_map.insert("content-length".to_string(), body.len().to_string());
+        req_headers_map.insert(
+            "user-agent".to_string(),
+            format!("omni-mcp/{}", env!("CARGO_PKG_VERSION")),
+        );
+        if let Some(ref tok) = bearer_val {
+            req_headers_map.insert("authorization".to_string(), format!("Bearer {}", tok));
+        }
+        for (k, v) in &resolved_headers {
+            req_headers_map.insert(k.to_lowercase(), v.clone());
+        }
+        if let Some(ref sid) = sid_opt {
+            req_headers_map.insert("mcp-session-id".to_string(), sid.clone());
+        }
+        req_headers_map.insert("accept".to_string(), accept_header.to_string());
+        if let Some(ref ev_id) = last_ev_opt {
+            req_headers_map.insert("last-event-id".to_string(), ev_id.clone());
+        }
+
+        let mut req_header = format!(
+            "{} {} HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nAccept: {}\r\nContent-Length: {}\r\nUser-Agent: omni-mcp/{}\r\nConnection: close\r\n",
+            http_method,
+            path,
+            host_header,
+            accept_header,
+            body.len(),
+            env!("CARGO_PKG_VERSION")
+        );
+        if let Some(ref proto) = *self.negotiated_protocol_version.lock().unwrap() {
+            req_header.push_str(&format!("Mcp-Protocol-Version: {}\r\n", proto));
+        }
+        if let Some(ref tok) = bearer_val {
+            req_header.push_str(&format!("Authorization: Bearer {}\r\n", tok));
+        }
+        for (k, v) in resolved_headers {
+            req_header.push_str(&format!("{}: {}\r\n", k, v));
+        }
+        if let Some(ref sid) = sid_opt {
+            req_header.push_str(&format!("Mcp-Session-Id: {}\r\n", sid));
+        }
+        if let Some(ref ev_id) = last_ev_opt {
+            req_header.push_str(&format!("Last-Event-ID: {}\r\n", ev_id));
+        }
+        req_header.push_str("\r\n");
+
+        Ok((pinned_addr, host_header, path, req_headers_map, req_header))
+    }
+
+    #[allow(clippy::type_complexity)]
+    async fn send_raw_http_async(
+        &self,
+        http_method: &str,
+        body: &[u8],
+        timeout_override_ms: Option<u64>,
+    ) -> Result<(u16, BTreeMap<String, String>, Vec<u8>), String> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let timeout = Duration::from_millis(timeout_override_ms.unwrap_or(self.call_timeout_ms));
+        let max_bytes = self.max_response_bytes;
+
+        let io_fut = async {
+            let (pinned_addr, host_header, path, req_headers_map, req_header) = self
+                .prepare_request_async(
+                    http_method,
+                    body,
+                    "application/json, text/event-stream",
+                    None,
+                )
+                .await?;
+
+            if let Some(mock_resp) = invoke_mock_http(&self.url, &path, &req_headers_map, body) {
+                let (status_code, headers_map, resp_body) = mock_resp;
+                if resp_body.len() > max_bytes {
+                    return Err(format!(
+                        "Upstream response size {} exceeds max_response_bytes ({})",
+                        resp_body.len(),
+                        max_bytes
+                    ));
+                }
+                let sid = headers_map
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("mcp-session-id"))
+                    .map(|(_, v)| v.clone());
+                if let Some(upstream_sid) = sid {
+                    if !upstream_sid.is_empty() {
+                        *self.session_id.lock().unwrap() = Some(upstream_sid);
+                    }
+                }
+                return Ok((status_code, headers_map, resp_body));
+            }
+
+            let mut transport = self
+                .connect_async_transport(pinned_addr, &host_header)
+                .await?;
+            transport
+                .write_all(req_header.as_bytes())
+                .await
+                .map_err(|e| format!("Async write headers failed: {}", e))?;
+            if !body.is_empty() {
+                transport
+                    .write_all(body)
+                    .await
+                    .map_err(|e| format!("Async write body failed: {}", e))?;
+            }
+            transport
+                .flush()
+                .await
+                .map_err(|e| format!("Async flush failed: {}", e))?;
+
+            let mut reader = tokio::io::BufReader::new(transport);
+            let mut status_line = String::new();
+            read_line_capped_async_upstream(&mut reader, &mut status_line, 8192).await?;
+            let status_parts: Vec<&str> = status_line.split_whitespace().collect();
+            if status_parts.len() < 2 {
+                return Err(format!(
+                    "Malformed HTTP status line: '{}'",
+                    status_line.trim()
+                ));
+            }
+            let status_code: u16 = status_parts[1]
+                .parse()
+                .map_err(|_| format!("Invalid status code in line: '{}'", status_line.trim()))?;
+            if (300..=399).contains(&status_code) {
+                return Err("SSRF Guard: HTTP redirects are not followed".to_string());
+            }
+
+            let mut headers_map: BTreeMap<String, String> = BTreeMap::new();
+            let mut content_length: Option<usize> = None;
+            let mut is_chunked = false;
+            loop {
+                let mut line = String::new();
+                let n = read_line_capped_async_upstream(&mut reader, &mut line, 8192).await?;
+                if n == 0 || line.trim().is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    let key_lower = k.trim().to_lowercase();
+                    let val_trimmed = v.trim().to_string();
+                    if key_lower == "content-length" {
+                        content_length = val_trimmed.parse().ok();
+                    } else if key_lower == "transfer-encoding"
+                        && val_trimmed.to_lowercase().contains("chunked")
+                    {
+                        is_chunked = true;
+                    }
+                    headers_map.insert(key_lower, val_trimmed);
+                }
+            }
+
+            if let Some(upstream_sid) = headers_map.get("mcp-session-id") {
+                if !upstream_sid.is_empty() {
+                    *self.session_id.lock().unwrap() = Some(upstream_sid.clone());
+                }
+            }
+
+            let mut resp_body = Vec::new();
+            if let Some(len) = content_length {
+                if len > max_bytes {
+                    return Err(format!(
+                        "Upstream Content-Length {} exceeds max_response_bytes ({})",
+                        len, max_bytes
+                    ));
+                }
+                resp_body.resize(len, 0);
+                if len > 0 {
+                    reader
+                        .read_exact(&mut resp_body)
+                        .await
+                        .map_err(|e| format!("Failed to read async HTTP response body: {}", e))?;
+                }
+            } else if is_chunked {
+                resp_body = read_chunked_body_async_upstream(&mut reader, max_bytes).await?;
+            } else {
+                let cap = (max_bytes as u64).saturating_add(1);
+                reader
+                    .take(cap)
+                    .read_to_end(&mut resp_body)
+                    .await
+                    .map_err(|e| format!("Failed to read async HTTP response body: {}", e))?;
+                if resp_body.len() > max_bytes {
+                    return Err(format!(
+                        "Upstream response exceeded max_response_bytes ({})",
+                        max_bytes
+                    ));
+                }
+            }
+
+            Ok((status_code, headers_map, resp_body))
+        };
+
+        tokio::time::timeout(timeout, io_fut).await.map_err(|_| {
+            format!(
+                "Upstream async HTTP call to '{}' timed out after {}ms",
+                self.url,
+                timeout.as_millis()
+            )
+        })?
+    }
+
+    async fn decode_response_json_async(
+        &self,
+        headers: &BTreeMap<String, String>,
+        resp_bytes: &[u8],
+        expected_id: Option<u64>,
+    ) -> Result<JsonValue, String> {
+        let (parsed, reverse_replies) =
+            self.decode_response_json_inner(headers, resp_bytes, expected_id)?;
+        for reply in reverse_replies {
+            let _ = self
+                .send_raw_http_async("POST", &reply.to_string_compact().into_bytes(), None)
+                .await;
+        }
+        Ok(parsed)
+    }
+
+    /// Native async MCP lifecycle `initialize` + `notifications/initialized`.
+    pub async fn initialize_async(&self) -> Result<(), String> {
+        let mut last_err = String::new();
+        let mut negotiated: Option<String> = None;
+        for candidate_version in [crate::models::LATEST_MCP_PROTOCOL_VERSION, "2025-11-25"] {
+            let init_req = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": candidate_version,
+                    "capabilities": {},
+                    "clientInfo": {
+                        "name": "omni-mcp",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                }
+            });
+
+            let body = init_req.to_string_compact().into_bytes();
+            let (status, headers, resp_bytes) =
+                self.send_raw_http_async("POST", &body, None).await?;
+
+            if status != 200 {
+                last_err = format!(
+                    "Upstream initialize returned HTTP {}: {}",
+                    status,
+                    String::from_utf8_lossy(&resp_bytes)
+                );
+                continue;
+            }
+
+            let parsed = self
+                .decode_response_json_async(&headers, &resp_bytes, Some(1))
+                .await?;
+            if let Some(err) = parsed.get("error") {
+                last_err = format!("Initialize error: {}", err.to_string_compact());
+                continue;
+            }
+
+            let pv = parsed
+                .get("result")
+                .and_then(|r| r.get("protocolVersion"))
+                .and_then(|v| v.as_str())
+                .unwrap_or(candidate_version)
+                .to_string();
+            negotiated = Some(pv);
+            break;
+        }
+
+        let negotiated_pv = match negotiated {
+            Some(pv) => pv,
+            None => return Err(last_err),
+        };
+        *self.negotiated_protocol_version.lock().unwrap() = Some(negotiated_pv);
+
+        let notify = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        });
+        let _ = self
+            .send_raw_http_async("POST", &notify.to_string_compact().into_bytes(), None)
+            .await;
+
+        *self.last_initialize.lock().unwrap() = Some(now_epoch_secs());
+        Ok(())
+    }
+
+    /// Native async JSON-RPC 2.0 call with `tokio::net` + `AsyncClientTlsStream` + `tokio::time::timeout`.
+    pub async fn call_rpc_async(
+        &self,
+        method: &str,
+        params: JsonValue,
+    ) -> Result<JsonValue, String> {
+        self.call_rpc_with_options_async(method, params, self.reinit_on_404, None)
+            .await
+    }
+
+    pub async fn call_rpc_with_reinit_async(
+        &self,
+        method: &str,
+        params: JsonValue,
+        allow_reinit_on_404: bool,
+    ) -> Result<JsonValue, String> {
+        self.call_rpc_with_options_async(method, params, allow_reinit_on_404, None)
+            .await
+    }
+
+    pub async fn call_rpc_with_options_async(
+        &self,
+        method: &str,
+        params: JsonValue,
+        allow_reinit_on_404: bool,
+        timeout_override_ms: Option<u64>,
+    ) -> Result<JsonValue, String> {
+        if self.last_initialize.lock().unwrap().is_none() {
+            self.initialize_async().await?;
+        }
+
+        let req_id = self.next_request_id.fetch_add(1, Ordering::SeqCst) + 2;
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": method,
+            "params": params
+        });
+
+        let body = req.to_string_compact().into_bytes();
+        let (mut status, mut headers, mut resp_bytes) = self
+            .send_raw_http_async("POST", &body, timeout_override_ms)
+            .await?;
+
+        if status == 401 && self.bearer_ref.is_none() && !self.stateless_auth {
+            let secrets_dir = self.secrets_dir.clone();
+            let server_name = self.server_name.clone();
+            let registry = self.registry.clone();
+            let allow_loopback = self.allow_loopback;
+            let refreshed = tokio::task::spawn_blocking(move || {
+                let mut store = UpstreamOAuthTokenStore::new(&secrets_dir, None);
+                if let Some(reg) = registry {
+                    store = store.with_registry(reg);
+                }
+                store
+                    .refresh_access_token(&server_name, allow_loopback)
+                    .is_ok()
+            })
+            .await
+            .unwrap_or(false);
+            if refreshed {
+                let retry = self
+                    .send_raw_http_async("POST", &body, timeout_override_ms)
+                    .await?;
+                status = retry.0;
+                headers = retry.1;
+                resp_bytes = retry.2;
+            }
+        }
+
+        if status == 404 && self.session_mode == SessionMode::Stateful && allow_reinit_on_404 {
+            *self.session_id.lock().unwrap() = None;
+            self.initialize_async().await?;
+            let retry = self
+                .send_raw_http_async("POST", &body, timeout_override_ms)
+                .await?;
+            status = retry.0;
+            headers = retry.1;
+            resp_bytes = retry.2;
+        }
+
+        if status != 200 {
+            return Err(format!(
+                "Upstream call '{}' returned HTTP {}: {}",
+                method,
+                status,
+                String::from_utf8_lossy(&resp_bytes)
+            ));
+        }
+
+        let parsed = self
+            .decode_response_json_async(&headers, &resp_bytes, Some(req_id))
+            .await?;
+        if let Some(err) = parsed.get("error") {
+            let code = err.get("code").and_then(|c| c.as_i64()).unwrap_or(-32000);
+            let msg = err
+                .get("message")
+                .and_then(|m| m.as_str())
+                .unwrap_or("Unknown upstream error");
+            return Err(format!("MCP error {}: {}", code, msg));
+        }
+
+        parsed
+            .get("result")
+            .cloned()
+            .ok_or_else(|| "Missing result in JSON-RPC response".to_string())
+    }
+
+    /// Native async paginated `tools/list` for VFS catalog discovery.
+    pub async fn fetch_raw_tools_async(&self) -> Result<Vec<JsonValue>, String> {
+        let mut out = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..MAX_PAGINATION_PAGES {
+            let mut params = JsonValue::object();
+            if let Some(ref cur) = cursor {
+                params.insert("cursor", cur.clone());
+            }
+            let result = self.call_rpc_async("tools/list", params).await?;
+            if let Some(arr) = result.get("tools").and_then(|t| t.as_array()) {
+                out.extend(arr.iter().cloned());
+            }
+            cursor = result
+                .get("nextCursor")
+                .and_then(|c| c.as_str())
+                .filter(|c| !c.is_empty())
+                .map(|c| c.to_string());
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Native async paginated `resources/list` for VFS catalog discovery.
+    pub async fn fetch_raw_resources_async(&self) -> Result<Vec<JsonValue>, String> {
+        let mut out = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..MAX_PAGINATION_PAGES {
+            let mut params = JsonValue::object();
+            if let Some(ref cur) = cursor {
+                params.insert("cursor", cur.clone());
+            }
+            let result = match self.call_rpc_async("resources/list", params).await {
+                Ok(r) => r,
+                Err(e) if e.contains("-32601") || e.contains("Method not found") => {
+                    return Ok(Vec::new());
+                }
+                Err(e) => return Err(e),
+            };
+            if let Some(arr) = result.get("resources").and_then(|r| r.as_array()) {
+                out.extend(arr.iter().cloned());
+            }
+            cursor = result
+                .get("nextCursor")
+                .and_then(|c| c.as_str())
+                .filter(|c| !c.is_empty())
+                .map(|c| c.to_string());
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Native async paginated `skills/list` (SEP-2640) for VFS catalog discovery.
+    pub async fn fetch_skills_async(&self) -> Result<Vec<JsonValue>, String> {
+        let mut out = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..MAX_PAGINATION_PAGES {
+            let mut params = JsonValue::object();
+            if let Some(ref cur) = cursor {
+                params.insert("cursor", cur.clone());
+            }
+            let result = match self.call_rpc_async("skills/list", params).await {
+                Ok(r) => r,
+                Err(e) if e.contains("-32601") || e.contains("Method not found") => {
+                    return Ok(Vec::new());
+                }
+                Err(e) => return Err(e),
+            };
+            if let Some(arr) = result.get("skills").and_then(|s| s.as_array()) {
+                out.extend(arr.iter().cloned());
+            }
+            cursor = result
+                .get("nextCursor")
+                .and_then(|c| c.as_str())
+                .filter(|c| !c.is_empty())
+                .map(|c| c.to_string());
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Native async paginated `resources/directory/read`.
+    pub async fn read_resource_directory_async(&self, uri: &str) -> Result<Vec<JsonValue>, String> {
+        let mut out = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..MAX_PAGINATION_PAGES {
+            let mut params = json!({ "uri": uri });
+            if let Some(ref cur) = cursor {
+                params.insert("cursor", cur.clone());
+            }
+            let result = self
+                .call_rpc_async("resources/directory/read", params)
+                .await?;
+            if let Some(arr) = result
+                .get("resources")
+                .or_else(|| result.get("entries"))
+                .and_then(|v| v.as_array())
+            {
+                out.extend(arr.iter().cloned());
+            }
+            cursor = result
+                .get("nextCursor")
+                .and_then(|c| c.as_str())
+                .filter(|c| !c.is_empty())
+                .map(|c| c.to_string());
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// Native async `resources/read` for a single URI.
+    pub async fn read_resource_async(&self, uri: &str) -> Result<JsonValue, String> {
+        self.call_rpc_async("resources/read", json!({ "uri": uri }))
+            .await
+    }
+
+    /// Native async `tools/call` with `reinit_on_404 = false`.
+    pub async fn call_tool_no_reinit_async(
+        &self,
+        tool_name: &str,
+        arguments: &JsonValue,
+    ) -> Result<JsonValue, String> {
+        self.call_tool_no_reinit_with_timeout_async(tool_name, arguments, None)
+            .await
+    }
+
+    /// Native async `tools/call` with `reinit_on_404 = false` and optional timeout override.
+    pub async fn call_tool_no_reinit_with_timeout_async(
+        &self,
+        tool_name: &str,
+        arguments: &JsonValue,
+        timeout_override_ms: Option<u64>,
+    ) -> Result<JsonValue, String> {
+        self.call_rpc_with_options_async(
+            "tools/call",
+            json!({
+                "name": tool_name,
+                "arguments": arguments.clone()
+            }),
+            false,
+            timeout_override_ms,
+        )
+        .await
+    }
+
+    /// Opens a long-lived MCP `2026-07-28` `POST subscriptions/listen` SSE push stream
+    /// (`Accept: text/event-stream`) with optional `Last-Event-ID` replay.
+    pub async fn open_subscription_stream_async(
+        &self,
+        last_event_id: Option<&str>,
+    ) -> Result<AsyncSseStream, String> {
+        if self.session_mode == SessionMode::Stateful
+            && self.last_initialize.lock().unwrap().is_none()
+        {
+            self.initialize_async().await?;
+        }
+
+        match self
+            .open_subscription_stream_once_async(last_event_id)
+            .await
+        {
+            Ok(stream) => Ok(stream),
+            Err((Some(404), _))
+                if self.session_mode == SessionMode::Stateful && self.reinit_on_404 =>
+            {
+                *self.session_id.lock().unwrap() = None;
+                self.initialize_async().await?;
+                self.open_subscription_stream_once_async(last_event_id)
+                    .await
+                    .map_err(|(_, e)| e)
+            }
+            Err((_, e)) => Err(e),
+        }
+    }
+
+    async fn open_subscription_stream_once_async(
+        &self,
+        last_event_id: Option<&str>,
+    ) -> Result<AsyncSseStream, (Option<u16>, String)> {
+        use tokio::io::AsyncWriteExt;
+
+        let req_id = self.next_request_id.fetch_add(1, Ordering::SeqCst) + 2;
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": "subscriptions/listen",
+            "params": {}
+        });
+        let body = req.to_string_compact().into_bytes();
+        let timeout = Duration::from_millis(self.call_timeout_ms);
+        let max_bytes = self.max_response_bytes;
+
+        let open_fut = async {
+            let (pinned_addr, host_header, _path, _req_headers_map, req_header) = self
+                .prepare_request_async("POST", &body, "text/event-stream", last_event_id)
+                .await
+                .map_err(|e| (None, e))?;
+
+            let mut transport = self
+                .connect_async_transport(pinned_addr, &host_header)
+                .await
+                .map_err(|e| (None, e))?;
+            transport
+                .write_all(req_header.as_bytes())
+                .await
+                .map_err(|e| {
+                    (
+                        None,
+                        format!("Failed writing subscriptions/listen headers: {}", e),
+                    )
+                })?;
+            transport.write_all(&body).await.map_err(|e| {
+                (
+                    None,
+                    format!("Failed writing subscriptions/listen body: {}", e),
+                )
+            })?;
+            transport.flush().await.map_err(|e| {
+                (
+                    None,
+                    format!("Failed flushing subscriptions/listen request: {}", e),
+                )
+            })?;
+
+            let mut reader = tokio::io::BufReader::new(transport);
+            let mut status_line = String::new();
+            read_line_capped_async_upstream(&mut reader, &mut status_line, 8192)
+                .await
+                .map_err(|e| (None, e))?;
+            let status_parts: Vec<&str> = status_line.split_whitespace().collect();
+            if status_parts.len() < 2 {
+                return Err((
+                    None,
+                    format!(
+                        "Malformed HTTP status line from subscriptions/listen: '{}'",
+                        status_line.trim()
+                    ),
+                ));
+            }
+            let status_code: u16 = status_parts[1].parse().map_err(|_| {
+                (
+                    None,
+                    format!(
+                        "Invalid HTTP status code from subscriptions/listen: '{}'",
+                        status_line.trim()
+                    ),
+                )
+            })?;
+            if (300..=399).contains(&status_code) {
+                return Err((
+                    Some(status_code),
+                    "SSRF Guard: HTTP redirects are not followed".to_string(),
+                ));
+            }
+
+            let mut headers_map: BTreeMap<String, String> = BTreeMap::new();
+            let mut is_chunked = false;
+            loop {
+                let mut line = String::new();
+                let n = read_line_capped_async_upstream(&mut reader, &mut line, 8192)
+                    .await
+                    .map_err(|e| (Some(status_code), e))?;
+                if n == 0 || line.trim().is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':') {
+                    let key_lower = k.trim().to_lowercase();
+                    let val_trimmed = v.trim().to_string();
+                    if key_lower == "transfer-encoding"
+                        && val_trimmed.to_lowercase().contains("chunked")
+                    {
+                        is_chunked = true;
+                    }
+                    headers_map.insert(key_lower, val_trimmed);
+                }
+            }
+
+            if let Some(upstream_sid) = headers_map.get("mcp-session-id") {
+                if !upstream_sid.is_empty() {
+                    *self.session_id.lock().unwrap() = Some(upstream_sid.clone());
+                }
+            }
+
+            if status_code != 200 {
+                return Err((
+                    Some(status_code),
+                    format!(
+                        "Upstream subscriptions/listen returned HTTP {}",
+                        status_code
+                    ),
+                ));
+            }
+            let is_sse = headers_map
+                .get("content-type")
+                .map(|v| v.to_ascii_lowercase().contains("text/event-stream"))
+                .unwrap_or(false);
+            if !is_sse {
+                return Err((
+                    Some(status_code),
+                    format!(
+                        "Upstream subscriptions/listen did not return text/event-stream (got {:?})",
+                        headers_map.get("content-type")
+                    ),
+                ));
+            }
+
+            Ok(AsyncSseStream {
+                reader,
+                is_chunked,
+                chunk_remaining: 0,
+                chunk_eof: false,
+                pending_buf: Vec::new(),
+                max_event_bytes: max_bytes,
+                headers: headers_map,
+            })
+        };
+
+        tokio::time::timeout(timeout, open_fut).await.map_err(|_| {
+            (
+                None,
+                format!(
+                    "Opening subscriptions/listen SSE stream to '{}' timed out after {}ms",
+                    self.url,
+                    timeout.as_millis()
+                ),
+            )
+        })?
     }
 }
 

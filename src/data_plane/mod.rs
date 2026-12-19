@@ -12,6 +12,7 @@ pub mod security;
 pub mod semantic_index;
 pub mod task_runner;
 pub mod translators;
+pub mod wasm_hooks;
 
 pub use cache::InMemoryConfigCache;
 pub use circuit_breaker::{CircuitBreakerRegistry, CircuitState, SemanticResponseCache};
@@ -35,3 +36,7 @@ pub use semantic_index::{
 };
 pub use task_runner::{TaskDispatchOutcome, TaskEventSink, TaskManager, TaskMetrics};
 pub use translators::ProtocolTranslator;
+pub use wasm_hooks::{
+    glob_match, WasmHookPhase, WasmPolicyHook, WasmPolicyHookRegistry, DEFAULT_WASM_HOOK_MAX_FUEL,
+    DEFAULT_WASM_HOOK_MAX_MEMORY_BYTES,
+};

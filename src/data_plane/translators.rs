@@ -17,6 +17,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 thread_local! {
+    #[allow(clippy::missing_const_for_thread_local)]
     static ACTIVE_CANCEL_FLAG: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
 }
 
@@ -280,15 +281,39 @@ impl ProtocolTranslator {
                                 .unwrap_or_else(|| "invalid arguments".to_string());
                             return Err(format!("Schema validation failed: {}", first_msg));
                         }
+                        let mut effective_args = target_args.clone();
+                        match cache.registry.wasm_hooks.evaluate_pre_tool_call(
+                            target_srv,
+                            target_tool,
+                            &actor_owned,
+                            t.is_mutation,
+                            &effective_args,
+                        ) {
+                            Ok(Some(mutated)) => effective_args = mutated,
+                            Ok(None) => {}
+                            Err((_hook_id, deny_reason)) => return Err(deny_reason),
+                        }
                         let mut nested_hdrs = HashMap::new();
                         nested_hdrs.insert("x-omni-caller-actor".to_string(), actor_owned.clone());
-                        translator_clone.execute_tool_call(
+                        let mut res = translator_clone.execute_tool_call(
                             target_srv,
                             t,
-                            target_args,
+                            &effective_args,
                             tok_owned.as_deref(),
                             Some(nested_hdrs),
-                        )
+                        )?;
+                        match cache.registry.wasm_hooks.evaluate_post_tool_result(
+                            target_srv,
+                            target_tool,
+                            &actor_owned,
+                            &effective_args,
+                            &res,
+                        ) {
+                            Ok(Some(mutated)) => res = mutated,
+                            Ok(None) => {}
+                            Err((_hook_id, deny_reason)) => return Err(deny_reason),
+                        }
+                        Ok(res)
                     },
                 );
 

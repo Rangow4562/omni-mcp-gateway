@@ -343,12 +343,13 @@ fn test_v6_8_skills_limits_deterministic_manifest_and_group_isolation() {
     assert!(engine.get_skill("beta-secret", &scope_a).is_none());
 
     // resources/read & resources/directory/read
-    let (uri, mime, text) = engine
+    let (uri, mime, text, is_binary) = engine
         .read_skill_resource("skill://alpha-ops/references/guide.md", &scope_a)
         .expect("read skill resource");
     assert_eq!(uri, "skill://alpha-ops/references/guide.md");
     assert_eq!(mime, "text/markdown");
     assert_eq!(text, "Step 1: Verify health");
+    assert!(!is_binary);
     assert!(engine
         .read_skill_resource("skill://beta-secret/SKILL.md", &scope_a)
         .is_err());
@@ -1774,6 +1775,7 @@ fn test_v6_8_audit_gaps_closed() {
                 content: "# Mig".to_string(),
                 size_bytes: 5,
                 sha256: "abc".to_string(),
+                is_binary: false,
             }],
             manifest_sha256: "sha_mig".to_string(),
             updated_at: 1.0,

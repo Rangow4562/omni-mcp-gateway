@@ -295,12 +295,12 @@ impl SkillEngine {
         true
     }
 
-    /// Reads a file from a `skill://<slug>/<path>` URI with scope enforcement.
-    pub fn read_skill_resource(
+    /// Reads a file entry from a `skill://<slug>/<path>` URI with scope enforcement.
+    pub fn read_skill_file(
         &self,
         uri: &str,
         scope: &SkillAccessScope,
-    ) -> Result<(String, String, String), String> {
+    ) -> Result<(String, SkillFileEntry), String> {
         let rest = uri
             .strip_prefix("skill://")
             .ok_or_else(|| format!("Invalid skill URI '{}'", uri))?;
@@ -319,9 +319,19 @@ impl SkillEngine {
             .ok_or_else(|| format!("File '{}' not found in skill '{}'", rel_path, slug))?;
         Ok((
             format!("skill://{}/{}", skill.slug, file.path),
-            file.mime_type.clone(),
-            file.content.clone(),
+            file.clone(),
         ))
+    }
+
+    /// Reads a file from a `skill://<slug>/<path>` URI with scope enforcement.
+    /// Returns `(resolved_uri, mime_type, content_or_base64, is_binary)`.
+    pub fn read_skill_resource(
+        &self,
+        uri: &str,
+        scope: &SkillAccessScope,
+    ) -> Result<(String, String, String, bool), String> {
+        let (resolved_uri, file) = self.read_skill_file(uri, scope)?;
+        Ok((resolved_uri, file.mime_type, file.content, file.is_binary))
     }
 
     /// Implements `resources/directory/read` lazy child listing for `skill://<slug>` or `skill://<slug>/<subdir>`.
@@ -474,9 +484,16 @@ impl SkillEngine {
                         SKILL_MAX_TOTAL_BYTES
                     ));
                 }
-                let content = String::from_utf8_lossy(&bytes).into_owned();
-                let mime = guess_skill_mime(&rel);
-                out.push(SkillFileEntry::new(rel, mime, content));
+                let is_bin =
+                    is_binary_skill_extension(&rel) || std::str::from_utf8(&bytes).is_err();
+                let mime = guess_skill_mime(&rel, is_bin);
+                if is_bin {
+                    out.push(SkillFileEntry::new_binary(rel, mime, &bytes));
+                } else {
+                    let content = String::from_utf8(bytes)
+                        .map_err(|e| format!("Invalid UTF-8 in '{}': {}", rel, e))?;
+                    out.push(SkillFileEntry::new(rel, mime, content));
+                }
             }
         }
         Ok(())
@@ -556,21 +573,53 @@ impl SkillEngine {
     }
 }
 
-fn guess_skill_mime(path: &str) -> &'static str {
-    if path.ends_with(".md") {
+fn is_binary_skill_extension(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    [
+        ".png", ".jpg", ".jpeg", ".webp", ".gif", ".pdf", ".wasm", ".ico", ".woff2", ".zip", ".bin",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+}
+
+fn guess_skill_mime(path: &str, is_binary: bool) -> &'static str {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".md") {
         "text/markdown"
-    } else if path.ends_with(".ts") || path.ends_with(".d.ts") {
+    } else if lower.ends_with(".ts") || lower.ends_with(".d.ts") {
         "application/typescript"
-    } else if path.ends_with(".js") {
+    } else if lower.ends_with(".js") {
         "application/javascript"
-    } else if path.ends_with(".json") {
+    } else if lower.ends_with(".json") {
         "application/json"
-    } else if path.ends_with(".yaml") || path.ends_with(".yml") {
+    } else if lower.ends_with(".yaml") || lower.ends_with(".yml") {
         "application/yaml"
-    } else if path.ends_with(".py") {
+    } else if lower.ends_with(".py") {
         "text/x-python"
-    } else if path.ends_with(".sh") {
+    } else if lower.ends_with(".sh") {
         "text/x-shellscript"
+    } else if lower.ends_with(".svg") {
+        "image/svg+xml"
+    } else if lower.ends_with(".png") {
+        "image/png"
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if lower.ends_with(".webp") {
+        "image/webp"
+    } else if lower.ends_with(".gif") {
+        "image/gif"
+    } else if lower.ends_with(".pdf") {
+        "application/pdf"
+    } else if lower.ends_with(".wasm") {
+        "application/wasm"
+    } else if lower.ends_with(".ico") {
+        "image/x-icon"
+    } else if lower.ends_with(".woff2") {
+        "font/woff2"
+    } else if lower.ends_with(".zip") {
+        "application/zip"
+    } else if lower.ends_with(".bin") || is_binary {
+        "application/octet-stream"
     } else {
         "text/plain"
     }

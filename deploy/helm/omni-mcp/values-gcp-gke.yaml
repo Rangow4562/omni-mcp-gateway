@@ -1,4 +1,10 @@
-# GCP GKE preset — Google Cloud Storage blob backend
+# GCP GKE preset — Keyless Workload Identity Federation + Google Cloud Storage blob backend
+serviceAccount:
+  create: true
+  annotations:
+    # GKE Workload Identity Federation for Google Cloud Storage
+    iam.gke.io/gcp-service-account: "omni-mcp-gcs@my-gcp-project.iam.gserviceaccount.com"
+
 gateway:
   publicBaseUrl: "https://mcp.gcp.example.com"
   enableFileUploadsExtension: true
