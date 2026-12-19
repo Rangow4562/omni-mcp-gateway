@@ -24,8 +24,18 @@ use omni_mcp::upstream::http::{
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
+fn unique_test_data_dir() -> String {
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("omni_v75_test_{}_{}", std::process::id(), id));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::create_dir_all(&dir);
+    dir.to_string_lossy().into_owned()
+}
+
 fn make_ctx(auth_secret: &str) -> ProductionGatewayContext {
     let mut cfg = OmniConfig::from_env();
+    cfg.data_dir = unique_test_data_dir();
     cfg.demo_seed = true;
     cfg.require_mcp_auth = false;
     cfg.auth_secret = auth_secret.to_string();
@@ -1837,6 +1847,7 @@ async fn p1_6_mcp_subscriptions_listen_sse_push_replay_and_contracts() {
     // 4. Verify OMNI_REQUIRE_MCP_AUTH still blocks unauthenticated SSE subscriptions/listen with 401
     {
         let mut auth_cfg = OmniConfig::from_env();
+        auth_cfg.data_dir = unique_test_data_dir();
         auth_cfg.demo_seed = true;
         auth_cfg.require_mcp_auth = true;
         let auth_ctx = ProductionGatewayContext::new(Some(auth_cfg));

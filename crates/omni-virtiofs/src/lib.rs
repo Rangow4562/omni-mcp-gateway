@@ -749,7 +749,7 @@ mod linux_vhost {
             return;
         };
         // Verify 2-byte alignment required for `AtomicU16` references to `avail.idx` and `used.idx`.
-        if (avail as usize) % 2 != 0 || (used as usize) % 2 != 0 {
+        if ((avail as usize) & 1) != 0 || ((used as usize) & 1) != 0 {
             return;
         }
         let ptrs = VringPtrs { desc, avail, used };

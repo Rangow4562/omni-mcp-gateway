@@ -134,7 +134,7 @@ jobs:
       - name: Run Playwright E2E
         run: |
           npx --prefix ui playwright install chromium
-          ./target/release/omni-gateway 8080 --demo &
+          OMNI_DATA_DIR=$(mktemp -d) ./target/release/omni-gateway 8080 --demo &
           sleep 2
           (cd ui && npx playwright test)
 
