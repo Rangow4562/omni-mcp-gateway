@@ -2416,13 +2416,40 @@ async fn p0_4_vfs_reload_inode_stability_debounced_event_bus_and_remote_sse_watc
         while let Ok((mut sock, _)) = poll_listener.accept().await {
             let tools_ref = poll_tool_list_srv.clone();
             tokio::spawn(async move {
-                let mut buf = [0u8; 4096];
-                let n = sock.read(&mut buf).await.unwrap_or(0);
-                if n == 0 {
+                let mut req_bytes = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut hdr_end = None;
+                let mut expected_len = 0usize;
+                loop {
+                    let n = sock.read(&mut tmp).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    req_bytes.extend_from_slice(&tmp[..n]);
+                    if hdr_end.is_none() {
+                        if let Some(pos) = req_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let h = String::from_utf8_lossy(&req_bytes[..pos]);
+                            for line in h.lines() {
+                                if let Some(v) = line.split_once(':').and_then(|(k, v)| {
+                                    k.eq_ignore_ascii_case("content-length").then_some(v)
+                                }) {
+                                    expected_len = v.trim().parse().unwrap_or(0);
+                                }
+                            }
+                            hdr_end = Some(pos + 4);
+                        }
+                    }
+                    if let Some(start) = hdr_end {
+                        if req_bytes.len() >= start + expected_len {
+                            break;
+                        }
+                    }
+                }
+                if req_bytes.is_empty() {
                     return;
                 }
-                let text = String::from_utf8_lossy(&buf[..n]);
-                let body_start = text.find("\r\n\r\n").map(|i| i + 4).unwrap_or(text.len());
+                let text = String::from_utf8_lossy(&req_bytes);
+                let body_start = hdr_end.unwrap_or(text.len());
                 let body_str = &text[body_start..];
                 let req = JsonValue::parse(body_str).unwrap_or_else(|_| JsonValue::object());
                 let id = req.get("id").cloned().unwrap_or(JsonValue::Int(1));
@@ -2437,6 +2464,8 @@ async fn p0_4_vfs_reload_inode_stability_debounced_event_bus_and_remote_sse_watc
                         let _ = sock
                             .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
                             .await;
+                        let _ = sock.flush().await;
+                        let _ = sock.shutdown().await;
                         return;
                     }
                     "subscriptions/listen" => {
@@ -2490,6 +2519,7 @@ async fn p0_4_vfs_reload_inode_stability_debounced_event_bus_and_remote_sse_watc
                 let _ = sock.write_all(hdr.as_bytes()).await;
                 let _ = sock.write_all(&resp_bytes).await;
                 let _ = sock.flush().await;
+                let _ = sock.shutdown().await;
             });
         }
     });
@@ -2769,9 +2799,36 @@ async fn p1_7_chunked_sse_utf8_keepalive_and_stateful_404_reinit_on_subscription
             let Ok((mut sock, _)) = listener.accept().await else {
                 break;
             };
+            let mut req_bytes = Vec::new();
             let mut req_buf = [0u8; 4096];
-            let n = sock.read(&mut req_buf).await.unwrap_or(0);
-            let req = String::from_utf8_lossy(&req_buf[..n]);
+            let mut hdr_end = None;
+            let mut expected_len = 0usize;
+            loop {
+                let n = sock.read(&mut req_buf).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                req_bytes.extend_from_slice(&req_buf[..n]);
+                if hdr_end.is_none() {
+                    if let Some(pos) = req_bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let h = String::from_utf8_lossy(&req_bytes[..pos]);
+                        for line in h.lines() {
+                            if let Some(v) = line.split_once(':').and_then(|(k, v)| {
+                                k.eq_ignore_ascii_case("content-length").then_some(v)
+                            }) {
+                                expected_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                        hdr_end = Some(pos + 4);
+                    }
+                }
+                if let Some(start) = hdr_end {
+                    if req_bytes.len() >= start + expected_len {
+                        break;
+                    }
+                }
+            }
+            let req = String::from_utf8_lossy(&req_bytes);
             if req.contains("\"initialize\"") {
                 let body = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2026-07-28","capabilities":{"resources":{"subscribe":true}}}}"#;
                 let resp = format!(
@@ -2780,12 +2837,16 @@ async fn p1_7_chunked_sse_utf8_keepalive_and_stateful_404_reinit_on_subscription
                     body
                 );
                 let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.flush().await;
+                let _ = sock.shutdown().await;
             } else if req.contains("notifications/initialized") {
                 let _ = sock
                     .write_all(
                         b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                     )
                     .await;
+                let _ = sock.flush().await;
+                let _ = sock.shutdown().await;
             } else if req.contains("subscriptions/listen") {
                 assert!(
                     req.contains("Mcp-Session-Id: sid-live"),
@@ -2799,6 +2860,8 @@ async fn p1_7_chunked_sse_utf8_keepalive_and_stateful_404_reinit_on_subscription
                             b"HTTP/1.1 404 Not Found\r\nContent-Length: 15\r\nConnection: close\r\n\r\nsession expired",
                         )
                         .await;
+                    let _ = sock.flush().await;
+                    let _ = sock.shutdown().await;
                     continue;
                 }
                 // Serve Transfer-Encoding: chunked SSE with a keepalive comment and multi-byte UTF-8
@@ -2827,6 +2890,7 @@ async fn p1_7_chunked_sse_utf8_keepalive_and_stateful_404_reinit_on_subscription
                 let _ = sock.write_all(c2).await;
                 let _ = sock.write_all(b"\r\n0\r\n\r\n").await;
                 let _ = sock.flush().await;
+                let _ = sock.shutdown().await;
                 break;
             }
         }
